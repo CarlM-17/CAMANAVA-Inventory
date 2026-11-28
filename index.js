@@ -2147,10 +2147,23 @@ app.get('/api/skus', (req, res) => {
   res.json({ total, page: p, pageSize: ps, totalPages: Math.ceil(total / ps), rows: pageRows });
 });
 
+// Risk-matrix scope — comma-separated catName values the caller wants to keep
+// (e.g. "FOOD 1,FOOD 2,NON FOOD"). Matched case-insensitively and tolerant of
+// spaces/dashes (so "NONFOOD" and "NON-FOOD" line up with "NON FOOD").
+function parseCategoriesFilter(q) {
+  const raw = (q.categories || '').toString().trim();
+  if (!raw) return null;
+  const norm = s => (s || '').toString().toUpperCase().replace(/[-\s]+/g, '');
+  const wanted = new Set(raw.split(',').map(norm).filter(Boolean));
+  return (r) => wanted.has(norm(r.catName));
+}
+
 app.get('/api/stores', (req, res) => {
   if (!cache.ready) return res.json({ error: 'Cache not ready' });
   const filters = resolveFilters(req);
-  const filtered = applyFilters(cache.rows, filters);
+  let filtered = applyFilters(cache.rows, filters);
+  const catMatch = parseCategoriesFilter(req.query);
+  if (catMatch) filtered = filtered.filter(catMatch);
   const storeGroups = {};
   for (const r of filtered) {
     const key = r.storeNumber;
@@ -2187,7 +2200,9 @@ app.get('/api/stores', (req, res) => {
 app.get('/api/suppliers', (req, res) => {
   if (!cache.ready) return res.json({ error: 'Cache not ready' });
   const filters = resolveFilters(req);
-  const filtered = applyFilters(cache.rows, filters);
+  let filtered = applyFilters(cache.rows, filters);
+  const catMatch = parseCategoriesFilter(req.query);
+  if (catMatch) filtered = filtered.filter(catMatch);
   const supplierGroups = {};
   for (const r of filtered) {
     if (!r.supplierCode) continue;
@@ -8162,9 +8177,15 @@ function daysCoverPill(days) {
   return '<span class="risk-pill risk-' + level + '">' + icon + ' ' + display + 'd</span>';
 }
 
+// Store Risk Matrix is scoped to the 3 core selling categories (Food 1 / Food 2 /
+// Non Food). Natural "Non Food" spelling with a space is preserved — the backend
+// matcher is case- and whitespace-tolerant, so "Non Food", "NON FOOD", "NONFOOD"
+// and "Non-Food" all line up.
+const RISK_MATRIX_CATEGORIES = 'Food 1,Food 2,Non Food';
 let riskMatrixData = [];
 async function loadRiskMatrix() {
-  const r = await fetch('/api/stores' + filterQuery());
+  const sep = filterQuery().indexOf('?') === 0 ? '&' : '?';
+  const r = await fetch('/api/stores' + filterQuery() + sep + 'categories=' + encodeURIComponent(RISK_MATRIX_CATEGORIES));
   const data = await r.json();
   if (!Array.isArray(data)) return;
   riskMatrixData = data;
@@ -10123,13 +10144,17 @@ async function loadStores() {
   renderTable('stores-body', data, renderStoreRow, 'stores-pagination', 'stores', tablePages.stores);
 }
 async function loadSuppliers() {
+  // Full list (powers the Suppliers detail table at the bottom of the tab)
   const r = await fetch('/api/suppliers' + filterQuery());
   const data = await r.json();
   if (!Array.isArray(data)) return;
-  supplierRiskData = data;
   tableData.suppliers = data;
-  renderSupplierRisk(data);
   renderTable('suppliers-body', data, renderSupplierRow, 'suppliers-pagination', 'suppliers', tablePages.suppliers);
+  // Risk Matrix at the top is restricted to the 3 core selling categories
+  const sep = filterQuery().indexOf('?') === 0 ? '&' : '?';
+  const rr = await fetch('/api/suppliers' + filterQuery() + sep + 'categories=' + encodeURIComponent(RISK_MATRIX_CATEGORIES));
+  const risk = await rr.json();
+  if (Array.isArray(risk)) { supplierRiskData = risk; renderSupplierRisk(risk); }
 }
 
 let supplierRiskData = [];
