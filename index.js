@@ -2270,7 +2270,7 @@ app.get('/api/suppliers/export-risk-xlsx', async (req, res) => {
       if (r.isDeadStock) s.dead++;
       s.skus.push(r);
     }
-    const suppliers = Object.values(g).map(s => {
+    let suppliers = Object.values(g).map(s => {
       const d = s.nonP || 1;
       s.criticalPct = (s.critical / d) * 100;
       s.oosPct = (s.oos / d) * 100;
@@ -2278,7 +2278,18 @@ app.get('/api/suppliers/export-risk-xlsx', async (req, res) => {
       s.deadPct = (s.dead / d) * 100;
       s.daysCover = s.totalWklSalesValue > 0 ? (s.totalValue * 7) / s.totalWklSalesValue : null;
       return s;
-    }).sort((a, b) => b.totalValue - a.totalValue);
+    });
+    // Honour on-screen order when the client provides it; otherwise default to totalValue desc
+    const orderParam = (req.query.order || '').toString().trim();
+    if (orderParam) {
+      const rank = {};
+      orderParam.split(',').forEach((c, i) => { rank[c] = i; });
+      const big = 1e9;
+      suppliers.sort((a, b) => (rank[a.supplierCode] == null ? big : rank[a.supplierCode]) - (rank[b.supplierCode] == null ? big : rank[b.supplierCode]));
+    } else {
+      suppliers.sort((a, b) => b.totalValue - a.totalValue);
+    }
+    const mode = (req.query.mode || 'detail').toString() === 'summary' ? 'summary' : 'detail';
 
     const DARK_GREEN = 'FF1B5E20', TEAL = 'FF1B7F78';
     const thin = { style: 'thin', color: { argb: 'FFBDBDBD' } };
@@ -2300,7 +2311,7 @@ app.get('/api/suppliers/export-risk-xlsx', async (req, res) => {
       ['Sales/Inv Ratio', 13], ['WTS', 9], ['Days Cover', 12],
       ['P8 Ave/Week', 13], ['Status', 15], ['Lost Sales/Wk', 14],
       ['PO On Order', 12], ['Trf On Order', 12], ['Last Sold', 13], ['Last Received', 14]];
-    const nCols = Math.max(sCols.length, iCols.length);
+    const nCols = mode === 'summary' ? sCols.length : Math.max(sCols.length, iCols.length);
 
     // Title + context lines
     ws.mergeCells(1, 1, 1, nCols);
@@ -2315,8 +2326,8 @@ app.get('/api/suppliers/export-risk-xlsx', async (req, res) => {
     const categoriesIn = (req.query.categories || 'all categories').toString();
     const sub = ws.getCell(2, 1);
     sub.value = 'As of ' + today + '  |  Scope: ' + scopeLabel + '  |  Categories: ' + categoriesIn +
-                '  |  ' + suppliers.length + ' suppliers  |  ' +
-                'Click the +/- at the left margin to expand each supplier’s SKUs';
+                '  |  ' + suppliers.length + ' suppliers' +
+                (mode === 'detail' ? '  |  Click the +/- at the left margin to expand each supplier’s SKUs' : '');
     sub.font = { italic: true, size: 10, color: { argb: 'FF37474F' } };
     sub.alignment = { vertical: 'middle', horizontal: 'center' };
     ws.getRow(2).height = 20;
@@ -2334,7 +2345,6 @@ app.get('/api/suppliers/export-risk-xlsx', async (req, res) => {
 
     let r = 4;
     suppliers.forEach(s => {
-      // Supplier summary row — level 0
       const sv = [s.supplierName, s.totalSKUs, Math.round(s.totalValue),
         +s.totalP8Ave.toFixed(2), s.daysCover == null ? null : Math.round(s.daysCover),
         +s.criticalPct.toFixed(1), +s.oosPct.toFixed(1),
@@ -2359,6 +2369,7 @@ app.get('/api/suppliers/export-risk-xlsx', async (req, res) => {
         }
       });
       r++;
+      if (mode === 'summary') return; // skip SKU detail in summary mode
       // Item header — level 1
       iCols.forEach(([h, w], i) => {
         const c = ws.getCell(r, i + 1); c.value = h;
@@ -2398,7 +2409,8 @@ app.get('/api/suppliers/export-risk-xlsx', async (req, res) => {
     });
 
     ws.views = [{ state: 'frozen', ySplit: 3 }];
-    const fname = scopeLabel.replace(/[^A-Za-z0-9 _-]/g, '').replace(/\s+/g, '_') + '_Supplier_Risk_' + new Date().toISOString().slice(0, 10) + '.xlsx';
+    const modeTag = mode === 'summary' ? 'Supplier_Only' : 'Supplier_with_SKU';
+    const fname = scopeLabel.replace(/[^A-Za-z0-9 _-]/g, '').replace(/\s+/g, '_') + '_Supplier_Risk_' + modeTag + '_' + new Date().toISOString().slice(0, 10) + '.xlsx';
     res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
     res.setHeader('Content-Disposition', 'attachment; filename="' + fname + '"');
     await wb.xlsx.write(res); res.end();
@@ -6796,7 +6808,8 @@ body, .app-shell { font-size: 14px; }
             </label>
             <button type="button" class="btn btn-sm" id="supplier-risk-expand-btn" onclick="supplierRiskCollapseAll()">Collapse all</button>
             <input type="text" class="table-search" placeholder="Search supplier..." oninput="searchTable('supplier-risk-table',this.value)"/>
-            <button type="button" class="btn btn-sm" onclick="exportSupplierRiskExcel()">⬇ Export Excel</button>
+            <button type="button" class="btn btn-sm" onclick="exportSupplierRiskExcel('summary')">⬇ Export Supplier only</button>
+            <button type="button" class="btn btn-sm" onclick="exportSupplierRiskExcel('detail')">⬇ Export Supplier with SKU</button>
           </div>
         </div>
         <div class="table-wrap" style="max-height:480px;">
@@ -10531,10 +10544,15 @@ function renderSupplierRiskDetail(code) {
     '</tbody></table></div>';
 }
 
-function exportSupplierRiskExcel() {
-  const sep = filterQuery().indexOf('?') === 0 ? '&' : '?';
-  const url = '/api/suppliers/export-risk-xlsx' + filterQuery() +
-    (supplierRiskAllCats ? '' : (sep + 'categories=' + encodeURIComponent(RISK_MATRIX_CATEGORIES)));
+function exportSupplierRiskExcel(mode) {
+  const m = mode === 'summary' ? 'summary' : 'detail';
+  let url = '/api/suppliers/export-risk-xlsx' + filterQuery();
+  const hasQ = url.indexOf('?') >= 0;
+  url += (hasQ ? '&' : '?') + 'mode=' + m;
+  if (!supplierRiskAllCats) url += '&categories=' + encodeURIComponent(RISK_MATRIX_CATEGORIES);
+  // Pass the visible supplier order so Excel rows match the on-screen order
+  const order = (supplierRiskData || []).map(s => s.supplierCode).filter(Boolean).join(',');
+  if (order) url += '&order=' + encodeURIComponent(order);
   const a = document.createElement('a');
   a.href = url; a.download = '';
   document.body.appendChild(a); a.click(); a.remove();
