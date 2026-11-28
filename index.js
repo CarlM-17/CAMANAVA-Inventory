@@ -10383,6 +10383,24 @@ let supplierRiskAllCats = false;
 let supplierRiskOpen = {};
 let supplierRiskSkus = {};
 let supplierRiskLoading = {};
+let supplierRiskSort = {}; // code -> { key, dir }
+
+function sortSupplierRiskSkus(code, key) {
+  const cur = supplierRiskSort[code] || { key: '', dir: 'asc' };
+  const dir = cur.key === key ? (cur.dir === 'asc' ? 'desc' : 'asc') : 'asc';
+  supplierRiskSort[code] = { key, dir };
+  const rows = supplierRiskSkus[code] || [];
+  const sign = dir === 'asc' ? 1 : -1;
+  rows.sort((a, b) => {
+    const av = a[key], bv = b[key];
+    if (av == null && bv == null) return 0;
+    if (av == null) return 1;
+    if (bv == null) return -1;
+    if (typeof av === 'number' && typeof bv === 'number') return (av - bv) * sign;
+    return String(av).localeCompare(String(bv)) * sign;
+  });
+  renderSupplierRisk(supplierRiskData);
+}
 
 function toggleSupplierRiskCats() {
   const cb = document.getElementById('supplier-risk-all-cats');
@@ -10468,13 +10486,27 @@ function renderSupplierRiskDetail(code) {
   const rows = supplierRiskSkus[code];
   if (!rows.length) return '<div style="padding:12px;color:var(--text2);font-size:12px;">No SKUs for this supplier</div>';
   const dash = '<span style="color:var(--text2);">—</span>';
-  const head = ['SKU','Description','Store','Area','Category','ABC','On Hand','Qty in Cases',
-                'Inv Value','Sales/Inv Ratio','WTS','Days Cover','P8 Ave/Week','Status',
-                'Lost Sales/Wk','PO On Order','Trf On Order','Last Sold','Last Received'];
+  const cols = [
+    ['SKU','skuCode',''],['Description','skuDesc',''],['Store','storeName',''],
+    ['Area','area',''],['Category','catName',''],['ABC','abc','num'],
+    ['On Hand','onHand','num'],['Qty in Cases','qtyCases','num'],['Inv Value','invValue','num'],
+    ['Sales/Inv Ratio','salesInvRatio','num'],['WTS','skuWTS','num'],['Days Cover','daysCover','num'],
+    ['P8 Ave/Week','p8ave','num'],['Status','status','num'],
+    ['Lost Sales/Wk','lostSalesPerWeek','num'],['PO On Order','poOrderGR','num'],
+    ['Trf On Order','trfOrderGR','num'],['Last Sold','dateLastSold','num'],
+    ['Last Received','dateLastReceived','num']
+  ];
+  const cur = supplierRiskSort[code] || { key: '', dir: 'asc' };
+  const headHtml = cols.map(([label, key, cls]) => {
+    const active = cur.key === key;
+    const arrow = active ? (cur.dir === 'asc' ? ' ▲' : ' ▼') : '';
+    return '<th class="' + cls + '" style="cursor:pointer;user-select:none;' +
+      (active ? 'color:var(--yellow);' : '') + '" ' +
+      'onclick="sortSupplierRiskSkus(\\'' + code + '\\',\\'' + key + '\\')">' +
+      label + arrow + '</th>';
+  }).join('');
   return '<div class="table-wrap" style="max-height:360px;margin:0;">' +
-    '<table style="font-size:11px;"><thead><tr>' +
-      head.map((h, i) => '<th class="' + (i >= 5 ? 'num' : '') + '">' + h + '</th>').join('') +
-    '</tr></thead><tbody>' +
+    '<table style="font-size:11px;"><thead><tr>' + headHtml + '</tr></thead><tbody>' +
     rows.map(r => '<tr>' +
       '<td class="mono">' + esc(r.skuCode) + '</td>' +
       '<td>' + esc(r.skuDesc || '') + '</td>' +
