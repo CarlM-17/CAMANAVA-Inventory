@@ -2197,6 +2197,217 @@ app.get('/api/stores', (req, res) => {
   res.json(result);
 });
 
+// SKUs for one supplier (used by the Supplier Risk Matrix expand-row). Honours
+// every top-bar filter plus the risk-matrix category scope.
+app.get('/api/suppliers/:code/skus', (req, res) => {
+  if (!cache.ready) return res.status(503).json({ error: 'Cache not ready' });
+  const code = String(req.params.code || '').trim();
+  if (!code) return res.status(400).json({ error: 'supplier code required' });
+  const filters = resolveFilters(req);
+  let rows = applyFilters(cache.rows, filters).filter(r => r.supplierCode === code);
+  const catMatch = parseCategoriesFilter(req.query);
+  if (catMatch) rows = rows.filter(catMatch);
+  const out = rows.map(r => {
+    let qtyCases = null;
+    if (r.stdPack > 0 && r.onHand > 0) qtyCases = +(r.onHand / r.stdPack).toFixed(2);
+    return {
+      storeNumber: r.storeNumber, storeName: r.storeName, area: r.area,
+      skuCode: r.skuCode, skuDesc: r.skuDesc, catName: r.catName,
+      abc: r.abc || 'C',
+      onHand: r.onHand, qtyCases,
+      invValue: Math.round(r.onHandValue || 0),
+      salesInvRatio: r.salesInvRatio == null ? null : +(+r.salesInvRatio).toFixed(4),
+      skuWTS: r.skuWTS == null ? null : +r.skuWTS.toFixed(1),
+      daysCover: r.skuDaysCover == null ? null : Math.round(r.skuDaysCover),
+      p8ave: r.p8ave, ads: r.ads || 0,
+      status: statusLabel(r.status),
+      lostSalesPerWeek: Math.round(r.lostSalesPerWeek || 0),
+      poOrderGR: r.poOrderGR || 0, trfOrderGR: r.trfOrderGR || 0,
+      dateLastSold: formatDate(r.dateLastSold),
+      dateLastReceived: formatDate(r.dateLastReceived)
+    };
+  }).sort((a, b) => (b.invValue || 0) - (a.invValue || 0));
+  res.json({ ready: true, supplierCode: code, rows: out });
+});
+
+// Styled XLSX export of the Supplier Risk Matrix with per-supplier SKU detail
+// grouped via Excel outline levels (click the +/- at the left margin to collapse).
+app.get('/api/suppliers/export-risk-xlsx', async (req, res) => {
+  try {
+    if (!cache.ready) return res.status(503).send('Cache not ready');
+    const filters = resolveFilters(req);
+    let rows = applyFilters(cache.rows, filters);
+    const catMatch = parseCategoriesFilter(req.query);
+    if (catMatch) rows = rows.filter(catMatch);
+
+    // Title: "<Store Code> - <Store Name> Supplier Risk Matrix" when a single
+    // store is in scope, "CAMANAVA Supplier Risk Matrix" otherwise
+    let scopeLabel = 'CAMANAVA';
+    const storeCode = (filters.store || '').toString().trim();
+    if (storeCode) {
+      const first = rows.find(r => r.storeNumber === storeCode);
+      scopeLabel = first ? storeCode + ' - ' + first.storeName : storeCode;
+    }
+    const title = scopeLabel + ' Supplier Risk Matrix';
+
+    // Build the risk aggregates + per-supplier SKU list in one pass
+    const g = {};
+    for (const r of rows) {
+      const k = r.supplierCode; if (!k) continue;
+      if (!g[k]) g[k] = { supplierCode: k, supplierName: r.supplierName,
+        totalSKUs: 0, totalValue: 0, totalP8Ave: 0, totalLostSales: 0,
+        totalWklSalesValue: 0, critical: 0, oos: 0, overstock: 0, dead: 0, nonP: 0, skus: [] };
+      const s = g[k];
+      s.totalSKUs++;
+      s.totalValue += r.onHandValue || 0;
+      s.totalP8Ave += r.p8ave || 0;
+      s.totalLostSales += r.lostSalesPerWeek || 0;
+      s.totalWklSalesValue += (r.wkAveNet || 0) * (r.avgCost || 0);
+      if (r.merchGro !== 'P') s.nonP++;
+      if (r.isCritical && r.merchGro !== 'P') s.critical++;
+      if (r.isOutOfStock && r.merchGro !== 'P') s.oos++;
+      if (r.isOverstock) s.overstock++;
+      if (r.isDeadStock) s.dead++;
+      s.skus.push(r);
+    }
+    const suppliers = Object.values(g).map(s => {
+      const d = s.nonP || 1;
+      s.criticalPct = (s.critical / d) * 100;
+      s.oosPct = (s.oos / d) * 100;
+      s.overstockPct = (s.overstock / d) * 100;
+      s.deadPct = (s.dead / d) * 100;
+      s.daysCover = s.totalWklSalesValue > 0 ? (s.totalValue * 7) / s.totalWklSalesValue : null;
+      return s;
+    }).sort((a, b) => b.totalValue - a.totalValue);
+
+    const DARK_GREEN = 'FF1B5E20', TEAL = 'FF1B7F78';
+    const thin = { style: 'thin', color: { argb: 'FFBDBDBD' } };
+    const border = { top: thin, bottom: thin, left: thin, right: thin };
+    const bandCrit = p => p == null ? null : (p >= 20 ? 'FFFFCDD2' : p >= 10 ? 'FFFFF3C4' : 'FFC8E6C9');
+    const bandDC = d => d == null ? null : (d < 7 || d > 90 ? 'FFFFCDD2' : d < 15 || d > 60 ? 'FFFFF3C4' : 'FFC8E6C9');
+
+    const wb = new ExcelJS.Workbook();
+    wb.creator = 'CAMANAVA Inventory Dashboard';
+    wb.created = new Date();
+    const ws = wb.addWorksheet('Supplier Risk');
+    ws.properties.outlineProperties = { summaryBelow: false, summaryRight: false };
+
+    const sCols = [['Supplier', 32], ['SKUs', 9], ['Inv Value', 16], ['P8 Ave/Week', 13],
+      ['Days Cover', 12], ['Critical %', 11], ['OOS %', 10], ['Overstock %', 12],
+      ['Dead %', 10], ['Lost Sales/Wk', 15]];
+    const iCols = [['SKU', 14], ['Description', 38], ['Store', 24], ['Area', 14], ['Category', 12],
+      ['ABC', 7], ['On Hand', 11], ['Qty in Cases', 13], ['Inv Value', 15],
+      ['Sales/Inv Ratio', 13], ['WTS', 9], ['Days Cover', 12],
+      ['P8 Ave/Week', 13], ['Status', 15], ['Lost Sales/Wk', 14],
+      ['PO On Order', 12], ['Trf On Order', 12], ['Last Sold', 13], ['Last Received', 14]];
+    const nCols = Math.max(sCols.length, iCols.length);
+
+    // Title + context lines
+    ws.mergeCells(1, 1, 1, nCols);
+    const t = ws.getCell(1, 1);
+    t.value = title;
+    t.font = { bold: true, color: { argb: 'FFFFFFFF' }, size: 15 };
+    t.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: DARK_GREEN } };
+    t.alignment = { vertical: 'middle', horizontal: 'center' };
+    ws.getRow(1).height = 30;
+    ws.mergeCells(2, 1, 2, nCols);
+    const today = new Date().toLocaleDateString('en-US', { year: 'numeric', month: 'long', day: 'numeric' });
+    const categoriesIn = (req.query.categories || 'all categories').toString();
+    const sub = ws.getCell(2, 1);
+    sub.value = 'As of ' + today + '  |  Scope: ' + scopeLabel + '  |  Categories: ' + categoriesIn +
+                '  |  ' + suppliers.length + ' suppliers  |  ' +
+                'Click the +/- at the left margin to expand each supplier’s SKUs';
+    sub.font = { italic: true, size: 10, color: { argb: 'FF37474F' } };
+    sub.alignment = { vertical: 'middle', horizontal: 'center' };
+    ws.getRow(2).height = 20;
+
+    // Supplier-level header (row 3)
+    sCols.forEach(([h, w], i) => {
+      const c = ws.getCell(3, i + 1); c.value = h;
+      c.font = { bold: true, color: { argb: 'FFFFFFFF' } };
+      c.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: DARK_GREEN } };
+      c.alignment = { vertical: 'middle', horizontal: 'center', wrapText: true };
+      c.border = border;
+      ws.getColumn(i + 1).width = w;
+    });
+    ws.getRow(3).height = 24;
+
+    let r = 4;
+    suppliers.forEach(s => {
+      // Supplier summary row — level 0
+      const sv = [s.supplierName, s.totalSKUs, Math.round(s.totalValue),
+        +s.totalP8Ave.toFixed(2), s.daysCover == null ? null : Math.round(s.daysCover),
+        +s.criticalPct.toFixed(1), +s.oosPct.toFixed(1),
+        +s.overstockPct.toFixed(1), +s.deadPct.toFixed(1),
+        Math.round(s.totalLostSales)];
+      sv.forEach((v, i) => {
+        const c = ws.getCell(r, i + 1);
+        c.value = v == null ? '—' : v;
+        c.border = border;
+        if (i === 1 || i === 4) c.numFmt = '#,##0';
+        if (i === 2) { c.numFmt = '₱#,##0'; c.font = { color: { argb: 'FF1B5E20' }, bold: true }; }
+        if (i === 3) c.numFmt = '#,##0.00';
+        if (i >= 5 && i <= 8) {
+          c.value = v == null ? 0 : v / 100; c.numFmt = '0.0%';
+          const fill = i === 5 ? bandCrit(v) : null;
+          if (fill) c.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: fill } };
+        }
+        if (i === 9) { c.numFmt = '₱#,##0'; c.font = { color: { argb: 'FFC62828' }, bold: true }; }
+        if (i === 4 && s.daysCover != null) {
+          const fill = bandDC(s.daysCover);
+          if (fill) c.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: fill } };
+        }
+      });
+      r++;
+      // Item header — level 1
+      iCols.forEach(([h, w], i) => {
+        const c = ws.getCell(r, i + 1); c.value = h;
+        c.font = { bold: true, color: { argb: 'FFFFFFFF' }, size: 10 };
+        c.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: TEAL } };
+        c.alignment = { vertical: 'middle', horizontal: 'center', wrapText: true };
+        c.border = border;
+        if (!ws.getColumn(i + 1).width || ws.getColumn(i + 1).width < w) ws.getColumn(i + 1).width = w;
+      });
+      ws.getRow(r).outlineLevel = 1;
+      r++;
+      // SKU rows — level 1
+      s.skus.sort((a, b) => (b.onHandValue || 0) - (a.onHandValue || 0)).forEach(k => {
+        const qtyCases = (k.stdPack > 0 && k.onHand > 0) ? +(k.onHand / k.stdPack).toFixed(2) : null;
+        const vals = [k.skuCode, k.skuDesc, k.storeName, k.area, k.catName,
+          k.abc || 'C', k.onHand, qtyCases, Math.round(k.onHandValue || 0),
+          k.salesInvRatio == null ? null : +(+k.salesInvRatio).toFixed(4),
+          k.skuWTS == null ? null : +k.skuWTS.toFixed(1),
+          k.skuDaysCover == null ? null : Math.round(k.skuDaysCover),
+          k.p8ave, statusLabel(k.status),
+          Math.round(k.lostSalesPerWeek || 0),
+          k.poOrderGR || 0, k.trfOrderGR || 0,
+          formatDate(k.dateLastSold), formatDate(k.dateLastReceived)];
+        vals.forEach((v, i) => {
+          const c = ws.getCell(r, i + 1);
+          c.value = (v == null || v === '') ? '—' : v;
+          c.border = border;
+          if ([6, 11, 14, 15, 16].indexOf(i) >= 0) c.numFmt = '#,##0';
+          if ([7, 10, 12].indexOf(i) >= 0) c.numFmt = '#,##0.##';
+          if (i === 8) c.numFmt = '₱#,##0';
+          if (i === 9) c.numFmt = '0.00%';
+          if (i === 14 && (k.lostSalesPerWeek || 0) > 0) c.font = { bold: true, color: { argb: 'FFC62828' } };
+        });
+        ws.getRow(r).outlineLevel = 1;
+        r++;
+      });
+    });
+
+    ws.views = [{ state: 'frozen', ySplit: 3 }];
+    const fname = scopeLabel.replace(/[^A-Za-z0-9 _-]/g, '').replace(/\s+/g, '_') + '_Supplier_Risk_' + new Date().toISOString().slice(0, 10) + '.xlsx';
+    res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+    res.setHeader('Content-Disposition', 'attachment; filename="' + fname + '"');
+    await wb.xlsx.write(res); res.end();
+  } catch (e) {
+    console.error('[Supplier Risk export]', e.message);
+    res.status(500).send('Export failed: ' + e.message);
+  }
+});
+
 app.get('/api/suppliers', (req, res) => {
   if (!cache.ready) return res.json({ error: 'Cache not ready' });
   const filters = resolveFilters(req);
@@ -6571,7 +6782,7 @@ body, .app-shell { font-size: 14px; }
       <!-- SUPPLIER RISK MATRIX -->
       <div class="section">
         <div class="section-header">
-          <div class="section-title">📊 Supplier Risk Matrix
+          <div class="section-title">📊 <span id="supplier-risk-title">Supplier Risk Matrix</span>
             <span style="font-size:10px;color:var(--text2);margin-left:8px;">
               <span style="color:#3fb950;">🟢 Low</span> &nbsp;
               <span style="color:#e3b341;">🟡 Medium</span> &nbsp;
@@ -6579,7 +6790,13 @@ body, .app-shell { font-size: 14px; }
             </span>
           </div>
           <div class="section-actions">
+            <label style="display:inline-flex;align-items:center;gap:6px;font-size:11px;color:var(--text2);user-select:none;cursor:pointer;">
+              <input type="checkbox" id="supplier-risk-all-cats" onchange="toggleSupplierRiskCats()"/>
+              Include other categories
+            </label>
+            <button type="button" class="btn btn-sm" id="supplier-risk-expand-btn" onclick="supplierRiskCollapseAll()">Collapse all</button>
             <input type="text" class="table-search" placeholder="Search supplier..." oninput="searchTable('supplier-risk-table',this.value)"/>
+            <button type="button" class="btn btn-sm" onclick="exportSupplierRiskExcel()">⬇ Export Excel</button>
           </div>
         </div>
         <div class="table-wrap" style="max-height:480px;">
@@ -10150,32 +10367,145 @@ async function loadSuppliers() {
   if (!Array.isArray(data)) return;
   tableData.suppliers = data;
   renderTable('suppliers-body', data, renderSupplierRow, 'suppliers-pagination', 'suppliers', tablePages.suppliers);
-  // Risk Matrix at the top is restricted to the 3 core selling categories
+  // Risk Matrix at the top — category scope toggles with the "Include other categories" checkbox
   const sep = filterQuery().indexOf('?') === 0 ? '&' : '?';
-  const rr = await fetch('/api/suppliers' + filterQuery() + sep + 'categories=' + encodeURIComponent(RISK_MATRIX_CATEGORIES));
+  const url = supplierRiskAllCats
+    ? '/api/suppliers' + filterQuery()
+    : '/api/suppliers' + filterQuery() + sep + 'categories=' + encodeURIComponent(RISK_MATRIX_CATEGORIES);
+  const rr = await fetch(url);
   const risk = await rr.json();
-  if (Array.isArray(risk)) { supplierRiskData = risk; renderSupplierRisk(risk); }
+  if (Array.isArray(risk)) { supplierRiskData = risk; supplierRiskOpen = {}; supplierRiskSkus = {}; renderSupplierRisk(risk); }
+  updateSupplierRiskTitle();
 }
 
 let supplierRiskData = [];
+let supplierRiskAllCats = false;
+let supplierRiskOpen = {};
+let supplierRiskSkus = {};
+let supplierRiskLoading = {};
+
+function toggleSupplierRiskCats() {
+  const cb = document.getElementById('supplier-risk-all-cats');
+  supplierRiskAllCats = !!(cb && cb.checked);
+  loadSuppliers();
+}
+
+function updateSupplierRiskTitle() {
+  // "233 - Malinta Supplier Risk Matrix" when store filter is set; "CAMANAVA Supplier Risk Matrix" otherwise
+  const el = document.getElementById('supplier-risk-title');
+  if (!el) return;
+  const storeCode = (activeFilters && activeFilters.store || '').toString().trim();
+  let scope = 'CAMANAVA';
+  if (storeCode) {
+    // First non-empty supplier has a storeName reachable via the full stores list; fall back to the code
+    const match = (tableData && tableData.stores || []).find(s => String(s.storeNumber) === storeCode);
+    scope = match ? storeCode + ' - ' + match.storeName : storeCode;
+  }
+  el.textContent = scope + ' Supplier Risk Matrix';
+}
+
+function supplierRiskCollapseAll() {
+  supplierRiskOpen = {};
+  renderSupplierRisk(supplierRiskData);
+}
+
+async function toggleSupplierRiskRow(code) {
+  if (supplierRiskOpen[code]) { delete supplierRiskOpen[code]; renderSupplierRisk(supplierRiskData); return; }
+  supplierRiskOpen[code] = true;
+  renderSupplierRisk(supplierRiskData);
+  if (supplierRiskSkus[code] || supplierRiskLoading[code]) return;
+  supplierRiskLoading[code] = true;
+  try {
+    const sep = filterQuery().indexOf('?') === 0 ? '&' : '?';
+    const url = '/api/suppliers/' + encodeURIComponent(code) + '/skus' + filterQuery() +
+      (supplierRiskAllCats ? '' : (sep + 'categories=' + encodeURIComponent(RISK_MATRIX_CATEGORIES)));
+    const r = await fetch(url);
+    const d = await r.json();
+    supplierRiskSkus[code] = (d && d.rows) || [];
+  } catch (e) { supplierRiskSkus[code] = []; }
+  supplierRiskLoading[code] = false;
+  if (supplierRiskOpen[code]) renderSupplierRisk(supplierRiskData);
+}
+
 function renderSupplierRisk(data) {
   const tbody = document.getElementById('supplier-risk-body');
   if (!tbody) return;
-  if (data.length === 0) { tbody.innerHTML = '<tr><td colspan="10" class="empty">No data</td></tr>'; return; }
-  tbody.innerHTML = data.map(s => {
-    return '<tr>' +
-      '<td>' + esc(s.supplierName) + '</td>' +
-      '<td class="mono">' + fmt(s.totalSKUs) + '</td>' +
-      '<td class="mono" style="color:var(--green-bright);">₱' + fmtN(s.totalValue) + '</td>' +
-      '<td class="mono">' + fmtN(s.totalP8Ave || 0) + '</td>' +
-      '<td>' + daysCoverPill(s.daysCover) + '</td>' +
-      '<td>' + riskPill(s.criticalPct, 'critical') + '</td>' +
-      '<td>' + riskPill(s.oosPct, 'oos') + '</td>' +
-      '<td>' + riskPill(s.overstockPct, 'overstock') + '</td>' +
-      '<td>' + riskPill(s.deadPct, 'dead') + '</td>' +
-      '<td class="mono" style="color:var(--red-light);font-weight:600;">₱' + fmtN(s.totalLostSales || 0) + '</td>' +
+  if (!data || !data.length) { tbody.innerHTML = '<tr><td colspan="10" class="empty">No data</td></tr>'; return; }
+  const q = (document.querySelector('#tab-suppliers input.table-search') || {}).value || '';
+  const needle = q.trim().toLowerCase();
+  const rows = needle ? data.filter(s => (s.supplierName || '').toLowerCase().includes(needle)) : data;
+  let html = '';
+  for (const s of rows) {
+    const isOpen = !!supplierRiskOpen[s.supplierCode];
+    const caret = isOpen ? '▼' : '▶';
+    html +=
+      '<tr class="sup-risk-grp" data-code="' + esc(s.supplierCode || '') + '" style="cursor:pointer;background:var(--bg2);">' +
+        '<td><span style="color:var(--blue);font-weight:700;margin-right:6px;">' + caret + '</span>' + esc(s.supplierName) + '</td>' +
+        '<td class="mono">' + fmt(s.totalSKUs) + '</td>' +
+        '<td class="mono" style="color:var(--green-bright);">₱' + fmtN(s.totalValue) + '</td>' +
+        '<td class="mono">' + fmtN(s.totalP8Ave || 0) + '</td>' +
+        '<td>' + daysCoverPill(s.daysCover) + '</td>' +
+        '<td>' + riskPill(s.criticalPct, 'critical') + '</td>' +
+        '<td>' + riskPill(s.oosPct, 'oos') + '</td>' +
+        '<td>' + riskPill(s.overstockPct, 'overstock') + '</td>' +
+        '<td>' + riskPill(s.deadPct, 'dead') + '</td>' +
+        '<td class="mono" style="color:var(--red-light);font-weight:600;">₱' + fmtN(s.totalLostSales || 0) + '</td>' +
       '</tr>';
-  }).join('');
+    if (isOpen) {
+      html += '<tr><td colspan="10" style="padding:0;background:var(--bg1);">' + renderSupplierRiskDetail(s.supplierCode) + '</td></tr>';
+    }
+  }
+  tbody.innerHTML = html;
+  tbody.querySelectorAll('tr.sup-risk-grp').forEach(tr => {
+    tr.onclick = () => toggleSupplierRiskRow(tr.getAttribute('data-code'));
+  });
+}
+
+function renderSupplierRiskDetail(code) {
+  if (supplierRiskLoading[code] || !supplierRiskSkus[code]) {
+    return '<div style="padding:12px;color:var(--text2);font-size:12px;">Loading SKUs…</div>';
+  }
+  const rows = supplierRiskSkus[code];
+  if (!rows.length) return '<div style="padding:12px;color:var(--text2);font-size:12px;">No SKUs for this supplier</div>';
+  const dash = '<span style="color:var(--text2);">—</span>';
+  const head = ['SKU','Description','Store','Area','Category','ABC','On Hand','Qty in Cases',
+                'Inv Value','Sales/Inv Ratio','WTS','Days Cover','P8 Ave/Week','Status',
+                'Lost Sales/Wk','PO On Order','Trf On Order','Last Sold','Last Received'];
+  return '<div class="table-wrap" style="max-height:360px;margin:0;">' +
+    '<table style="font-size:11px;"><thead><tr>' +
+      head.map((h, i) => '<th class="' + (i >= 5 ? 'num' : '') + '">' + h + '</th>').join('') +
+    '</tr></thead><tbody>' +
+    rows.map(r => '<tr>' +
+      '<td class="mono">' + esc(r.skuCode) + '</td>' +
+      '<td>' + esc(r.skuDesc || '') + '</td>' +
+      '<td>' + esc(r.storeName || '') + '</td>' +
+      '<td><span class="badge badge-blue">' + esc(r.area || '') + '</span></td>' +
+      '<td>' + esc(r.catName || '') + '</td>' +
+      (r.abc ? abcCell(r.abc) : '<td>' + dash + '</td>') +
+      '<td class="num mono">' + (r.onHand == null ? dash : fmt(r.onHand)) + '</td>' +
+      '<td class="num mono">' + (r.qtyCases == null ? dash : fmtN(r.qtyCases)) + '</td>' +
+      '<td class="num mono" style="color:var(--green-bright);">₱' + fmtN(r.invValue || 0) + '</td>' +
+      '<td class="num mono">' + (r.salesInvRatio == null ? dash : (r.salesInvRatio * 100).toFixed(2) + '%') + '</td>' +
+      '<td class="num mono">' + (r.skuWTS == null ? dash : fmtN(r.skuWTS)) + '</td>' +
+      '<td class="num mono">' + (r.daysCover == null ? dash : fmt(r.daysCover) + 'd') + '</td>' +
+      '<td class="num mono">' + fmtN(r.p8ave || 0) + '</td>' +
+      '<td>' + esc(r.status || '') + '</td>' +
+      '<td class="num mono" style="color:var(--red-light);font-weight:600;">₱' + fmt(r.lostSalesPerWeek || 0) + '</td>' +
+      '<td class="num mono">' + fmt(r.poOrderGR || 0) + '</td>' +
+      '<td class="num mono">' + fmt(r.trfOrderGR || 0) + '</td>' +
+      '<td class="mono">' + esc(r.dateLastSold || '') + '</td>' +
+      '<td class="mono">' + esc(r.dateLastReceived || '') + '</td>' +
+    '</tr>').join('') +
+    '</tbody></table></div>';
+}
+
+function exportSupplierRiskExcel() {
+  const sep = filterQuery().indexOf('?') === 0 ? '&' : '?';
+  const url = '/api/suppliers/export-risk-xlsx' + filterQuery() +
+    (supplierRiskAllCats ? '' : (sep + 'categories=' + encodeURIComponent(RISK_MATRIX_CATEGORIES)));
+  const a = document.createElement('a');
+  a.href = url; a.download = '';
+  document.body.appendChild(a); a.click(); a.remove();
 }
 
 let supplierRiskSortState = {};
