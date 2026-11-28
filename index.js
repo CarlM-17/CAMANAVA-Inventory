@@ -2197,6 +2197,137 @@ app.get('/api/stores', (req, res) => {
   res.json(result);
 });
 
+app.get('/api/stores/export-risk-xlsx', async (req, res) => {
+  try {
+    if (!cache.ready) return res.status(503).send('Cache not ready');
+    const filters = resolveFilters(req);
+    let rows = applyFilters(cache.rows, filters);
+    const catMatch = parseCategoriesFilter(req.query);
+    if (catMatch) rows = rows.filter(catMatch);
+
+    const scopeLabel = 'CAMANAVA';
+    const title = scopeLabel + ' Store Risk Matrix';
+
+    const g = {};
+    for (const r of rows) {
+      const k = r.storeNumber; if (k == null) continue;
+      if (!g[k]) g[k] = { storeNumber: r.storeNumber, storeName: r.storeName, area: r.area,
+        totalSKUs: 0, totalValue: 0, totalLostSales: 0, totalWklSalesValue: 0,
+        critical: 0, oos: 0, overstock: 0, dead: 0, nonP: 0 };
+      const s = g[k];
+      s.totalSKUs++;
+      s.totalValue += r.onHandValue || 0;
+      s.totalLostSales += r.lostSalesPerWeek || 0;
+      s.totalWklSalesValue += (r.wkAveNet || 0) * (r.avgCost || 0);
+      if (r.merchGro !== 'P') s.nonP++;
+      if (r.isCritical && r.merchGro !== 'P') s.critical++;
+      if (r.isOutOfStock && r.merchGro !== 'P') s.oos++;
+      if (r.isOverstock) s.overstock++;
+      if (r.isDeadStock) s.dead++;
+    }
+    let stores = Object.values(g).map(s => {
+      const d = s.nonP || 1;
+      s.criticalPct = (s.critical / d) * 100;
+      s.oosPct = (s.oos / d) * 100;
+      s.overstockPct = (s.overstock / d) * 100;
+      s.deadPct = (s.dead / d) * 100;
+      s.daysCover = s.totalWklSalesValue > 0 ? (s.totalValue * 7) / s.totalWklSalesValue : null;
+      return s;
+    });
+    const orderParam = (req.query.order || '').toString().trim();
+    if (orderParam) {
+      const rank = {};
+      orderParam.split(',').forEach((c, i) => { rank[c] = i; });
+      const big = 1e9;
+      stores.sort((a, b) => (rank[a.storeNumber] == null ? big : rank[a.storeNumber]) - (rank[b.storeNumber] == null ? big : rank[b.storeNumber]));
+    } else {
+      stores.sort((a, b) => b.totalValue - a.totalValue);
+    }
+
+    const DARK_GREEN = 'FF1B5E20';
+    const thin = { style: 'thin', color: { argb: 'FFBDBDBD' } };
+    const border = { top: thin, bottom: thin, left: thin, right: thin };
+    const bandCrit = p => p == null ? null : (p >= 20 ? 'FFFFCDD2' : p >= 10 ? 'FFFFF3C4' : 'FFC8E6C9');
+    const bandOos = p => p == null ? null : (p >= 10 ? 'FFFFCDD2' : p >= 5 ? 'FFFFF3C4' : 'FFC8E6C9');
+    const bandOver = p => p == null ? null : (p >= 30 ? 'FFFFCDD2' : p >= 15 ? 'FFFFF3C4' : 'FFC8E6C9');
+    const bandDead = p => p == null ? null : (p >= 10 ? 'FFFFCDD2' : p >= 5 ? 'FFFFF3C4' : 'FFC8E6C9');
+    const bandDC = d => d == null ? null : (d < 7 || d > 90 ? 'FFFFCDD2' : d < 15 || d > 60 ? 'FFFFF3C4' : 'FFC8E6C9');
+
+    const wb = new ExcelJS.Workbook();
+    wb.creator = 'CAMANAVA Inventory Dashboard';
+    wb.created = new Date();
+    const ws = wb.addWorksheet('Store Risk');
+
+    const sCols = [['Store #', 10], ['Store Name', 28], ['Area', 18], ['SKUs', 10],
+      ['Days Cover', 12], ['Critical %', 11], ['OOS %', 10],
+      ['Overstock %', 12], ['Dead %', 10], ['Lost Sales/Wk', 15]];
+    const nCols = sCols.length;
+
+    ws.mergeCells(1, 1, 1, nCols);
+    const t = ws.getCell(1, 1);
+    t.value = title;
+    t.font = { bold: true, color: { argb: 'FFFFFFFF' }, size: 15 };
+    t.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: DARK_GREEN } };
+    t.alignment = { vertical: 'middle', horizontal: 'center' };
+    ws.getRow(1).height = 30;
+
+    ws.mergeCells(2, 1, 2, nCols);
+    const today = new Date().toLocaleDateString('en-US', { year: 'numeric', month: 'long', day: 'numeric' });
+    const categoriesIn = (req.query.categories || 'all categories').toString();
+    const sub = ws.getCell(2, 1);
+    sub.value = 'As of ' + today + '  |  Scope: ' + scopeLabel + '  |  Categories: ' + categoriesIn +
+                '  |  ' + stores.length + ' stores';
+    sub.font = { italic: true, size: 10, color: { argb: 'FF37474F' } };
+    sub.alignment = { vertical: 'middle', horizontal: 'center' };
+    ws.getRow(2).height = 20;
+
+    sCols.forEach(([h, w], i) => {
+      const c = ws.getCell(3, i + 1); c.value = h;
+      c.font = { bold: true, color: { argb: 'FFFFFFFF' } };
+      c.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: DARK_GREEN } };
+      c.alignment = { vertical: 'middle', horizontal: 'center', wrapText: true };
+      c.border = border;
+      ws.getColumn(i + 1).width = w;
+    });
+    ws.getRow(3).height = 24;
+
+    let r = 4;
+    stores.forEach(s => {
+      const vals = [s.storeNumber, s.storeName, s.area, s.totalSKUs,
+        s.daysCover == null ? null : Math.round(s.daysCover),
+        +s.criticalPct.toFixed(1), +s.oosPct.toFixed(1),
+        +s.overstockPct.toFixed(1), +s.deadPct.toFixed(1),
+        Math.round(s.totalLostSales)];
+      vals.forEach((v, i) => {
+        const c = ws.getCell(r, i + 1);
+        c.value = v == null ? '—' : v;
+        c.border = border;
+        if (i === 3 || i === 4) c.numFmt = '#,##0';
+        if (i >= 5 && i <= 8) {
+          c.value = v == null ? 0 : v / 100; c.numFmt = '0.0%';
+          const fill = i === 5 ? bandCrit(v) : i === 6 ? bandOos(v) : i === 7 ? bandOver(v) : bandDead(v);
+          if (fill) c.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: fill } };
+        }
+        if (i === 9) { c.numFmt = '₱#,##0'; c.font = { color: { argb: 'FFC62828' }, bold: true }; }
+        if (i === 4 && s.daysCover != null) {
+          const fill = bandDC(s.daysCover);
+          if (fill) c.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: fill } };
+        }
+      });
+      r++;
+    });
+
+    ws.views = [{ state: 'frozen', ySplit: 3 }];
+    const fname = scopeLabel.replace(/[^A-Za-z0-9 _-]/g, '').replace(/\s+/g, '_') + '_Store_Risk_' + new Date().toISOString().slice(0, 10) + '.xlsx';
+    res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+    res.setHeader('Content-Disposition', 'attachment; filename="' + fname + '"');
+    await wb.xlsx.write(res); res.end();
+  } catch (e) {
+    console.error('[Store Risk export]', e.message);
+    res.status(500).send('Export failed: ' + e.message);
+  }
+});
+
 // SKUs for one supplier (used by the Supplier Risk Matrix expand-row). Honours
 // every top-bar filter plus the risk-matrix category scope.
 app.get('/api/suppliers/:code/skus', (req, res) => {
@@ -6264,7 +6395,7 @@ body, .app-shell { font-size: 14px; }
           </div>
           <div class="section-actions">
             <input type="text" class="table-search" placeholder="Search store..." oninput="searchTable('risk-matrix-table',this.value)"/>
-            <button class="btn btn-sm" onclick="exportData('stores')">⬇ Export Excel</button>
+            <button class="btn btn-sm" onclick="exportStoreRiskExcel()">⬇ Export Excel</button>
           </div>
         </div>
         <div class="table-wrap" style="max-height:520px;">
@@ -8451,7 +8582,8 @@ function sortRiskTable(colIndex) {
   const key = keys[colIndex];
   const asc = riskSortState[colIndex] !== true;
   riskSortState[colIndex] = asc;
-  const sorted = [...riskMatrixData].sort((a, b) => {
+  // Mutate master array so exports pick up the on-screen order
+  riskMatrixData.sort((a, b) => {
     const av = a[key], bv = b[key];
     if (av == null && bv == null) return 0;
     if (av == null) return asc ? 1 : -1;
@@ -8459,7 +8591,18 @@ function sortRiskTable(colIndex) {
     if (typeof av === 'number' && typeof bv === 'number') return asc ? av - bv : bv - av;
     return asc ? String(av).localeCompare(String(bv)) : String(bv).localeCompare(String(av));
   });
-  renderRiskMatrix(sorted);
+  renderRiskMatrix(riskMatrixData);
+}
+
+function exportStoreRiskExcel() {
+  let url = '/api/stores/export-risk-xlsx' + filterQuery();
+  const hasQ = url.indexOf('?') >= 0;
+  url += (hasQ ? '&' : '?') + 'categories=' + encodeURIComponent(RISK_MATRIX_CATEGORIES);
+  const order = (riskMatrixData || []).map(s => s.storeNumber).filter(x => x != null).join(',');
+  if (order) url += '&order=' + encodeURIComponent(order);
+  const a = document.createElement('a');
+  a.href = url; a.download = '';
+  document.body.appendChild(a); a.click(); a.remove();
 }
 
 // ─── TOP 300 SKU STORE PERFORMANCE (Overview) ─────────────────────────────────
