@@ -2295,6 +2295,9 @@ app.get('/api/suppliers/export-risk-xlsx', async (req, res) => {
     const thin = { style: 'thin', color: { argb: 'FFBDBDBD' } };
     const border = { top: thin, bottom: thin, left: thin, right: thin };
     const bandCrit = p => p == null ? null : (p >= 20 ? 'FFFFCDD2' : p >= 10 ? 'FFFFF3C4' : 'FFC8E6C9');
+    const bandOos = p => p == null ? null : (p >= 10 ? 'FFFFCDD2' : p >= 5 ? 'FFFFF3C4' : 'FFC8E6C9');
+    const bandOver = p => p == null ? null : (p >= 30 ? 'FFFFCDD2' : p >= 15 ? 'FFFFF3C4' : 'FFC8E6C9');
+    const bandDead = p => p == null ? null : (p >= 10 ? 'FFFFCDD2' : p >= 5 ? 'FFFFF3C4' : 'FFC8E6C9');
     const bandDC = d => d == null ? null : (d < 7 || d > 90 ? 'FFFFCDD2' : d < 15 || d > 60 ? 'FFFFF3C4' : 'FFC8E6C9');
 
     const wb = new ExcelJS.Workbook();
@@ -2359,7 +2362,7 @@ app.get('/api/suppliers/export-risk-xlsx', async (req, res) => {
         if (i === 3) c.numFmt = '#,##0.00';
         if (i >= 5 && i <= 8) {
           c.value = v == null ? 0 : v / 100; c.numFmt = '0.0%';
-          const fill = i === 5 ? bandCrit(v) : null;
+          const fill = i === 5 ? bandCrit(v) : i === 6 ? bandOos(v) : i === 7 ? bandOver(v) : bandDead(v);
           if (fill) c.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: fill } };
         }
         if (i === 9) { c.numFmt = '₱#,##0'; c.font = { color: { argb: 'FFC62828' }, bold: true }; }
@@ -10564,7 +10567,8 @@ function sortSupplierRisk(colIndex) {
   const key = keys[colIndex];
   const asc = supplierRiskSortState[colIndex] !== true;
   supplierRiskSortState[colIndex] = asc;
-  const sorted = [...supplierRiskData].sort((a, b) => {
+  // Re-sort the master array so exports use the on-screen order.
+  supplierRiskData.sort((a, b) => {
     const av = a[key], bv = b[key];
     if (av == null && bv == null) return 0;
     if (av == null) return asc ? 1 : -1;
@@ -10572,7 +10576,7 @@ function sortSupplierRisk(colIndex) {
     if (typeof av === 'number' && typeof bv === 'number') return asc ? av - bv : bv - av;
     return asc ? String(av).localeCompare(String(bv)) : String(bv).localeCompare(String(av));
   });
-  renderSupplierRisk(sorted);
+  renderSupplierRisk(supplierRiskData);
 }
 
 // ─── SKU ANALYSIS ─────────────────────────────────────────────────────────────
