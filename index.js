@@ -1330,7 +1330,7 @@ function applyFilters(rows, filters = {}) {
     if (filters.region && r.regionName !== filters.region) return false;
     if (filters.area && r.area !== filters.area) return false;
     if (filters.store && r.storeNumber !== filters.store) return false;
-    if (filters.category && r.catName !== filters.category) return false;
+    if (!catPass(filters, r.catName)) return false;
     if (filters.poType && r.poType !== filters.poType) return false;
     if (filters.dept && r.deptName !== filters.dept) return false;
     if (filters.subDept && r.subDeptName !== filters.subDept) return false;
@@ -1340,6 +1340,16 @@ function applyFilters(rows, filters = {}) {
     if (filters.skuStatus && r.skuStatus !== filters.skuStatus) return false;
     return true;
   });
+}
+
+// Category filter supports multiple categories (comma-separated) for the multi-select.
+// Memoized by the category string so the hot row loop doesn't re-split per row.
+let _catMemo = { key: null, set: null };
+function catPass(filters, catName) {
+  const c = filters.category;
+  if (!c) return true;
+  if (_catMemo.key !== c) _catMemo = { key: c, set: new Set(String(c).split(',').map(x => x.trim()).filter(Boolean)) };
+  return _catMemo.set.size === 0 || _catMemo.set.has(catName);
 }
 
 // Resolve filters with session area-lock enforced. Non-admin users are forced to their area.
@@ -1845,9 +1855,7 @@ app.get('/api/top300skus', (req, res) => {
     const key = (t.storeNumber || '').trim() + '_' + (t.sku || '').trim();
     const inv = idx[key];
     // Apply remaining filters against the joined InvData row
-    if (filters.category) {
-      if (!inv || inv.catName !== filters.category) continue;
-    }
+    if (filters.category && (!inv || !catPass(filters, inv.catName))) continue;
     if (filters.dept && (!inv || inv.deptName !== filters.dept)) continue;
     if (filters.subDept && (!inv || inv.subDeptName !== filters.subDept)) continue;
     if (filters.cls && (!inv || inv.clsName !== filters.cls)) continue;
@@ -1903,7 +1911,7 @@ app.get('/api/top300-store-metrics', (req, res) => {
     if (filters.store && t.storeNumber !== filters.store) continue;
     const key = (t.storeNumber || '').trim() + '_' + (t.sku || '').trim();
     const inv = idx[key];
-    if (filters.category && (!inv || inv.catName !== filters.category)) continue;
+    if (filters.category && (!inv || !catPass(filters, inv.catName))) continue;
     if (filters.supplier && (!inv || inv.supplierName !== filters.supplier)) continue;
 
     const storeKey = t.storeNumber;
@@ -3715,7 +3723,7 @@ app.get('/api/export-top300-xlsx', async (req, res) => {
     if (filters.store && t.storeNumber !== filters.store) continue;
     const key = (t.storeNumber || '').trim() + '_' + (t.sku || '').trim();
     const inv = idx[key];
-    if (filters.category && (!inv || inv.catName !== filters.category)) continue;
+    if (filters.category && (!inv || !catPass(filters, inv.catName))) continue;
     if (filters.supplier && (!inv || inv.supplierName !== filters.supplier)) continue;
     const status = inv ? statusLabel(inv.status) : 'Not Found';
     rows.push({
@@ -6289,9 +6297,16 @@ body, .app-shell { font-size: 14px; }
       </div>
       <div class="fb-group">
         <label>Category</label>
-        <select class="filter-select" id="f-category" onchange="applyFilter('category',this.value)">
-          <option value="">All Categories</option>
-        </select>
+        <div class="cat-ms" id="f-category-ms" style="position:relative;display:inline-block;">
+          <button type="button" class="filter-select" id="f-category-btn" onclick="toggleCategoryPop(event)" style="text-align:left;cursor:pointer;min-width:170px;">All Categories</button>
+          <div id="f-category-pop" style="display:none;position:absolute;top:100%;left:0;z-index:9999;background:#111418;border:1px solid #30363d;border-radius:6px;box-shadow:0 8px 24px rgba(0,0,0,0.6);min-width:220px;max-width:300px;max-height:340px;overflow:hidden;margin-top:2px;">
+            <div style="padding:8px;border-bottom:1px solid #30363d;display:flex;gap:4px;background:#161b22;">
+              <input type="text" id="f-category-search" placeholder="Search..." oninput="filterCategoryPop(this.value)" style="flex:1;padding:6px 8px;font-size:12px;background:#0d1117;border:1px solid #30363d;border-radius:4px;color:#e6edf3;">
+              <button type="button" onclick="resetCategoryMS();applyFilter('category','');" style="padding:4px 10px;font-size:11px;background:#21262d;border:1px solid #30363d;color:#e6edf3;border-radius:4px;cursor:pointer;">Clear</button>
+            </div>
+            <div id="f-category-list" style="max-height:280px;overflow-y:auto;padding:4px 0;background:#111418;"></div>
+          </div>
+        </div>
       </div>
       <div class="fb-group">
         <label>Store</label>
@@ -8211,7 +8226,7 @@ async function loadFilters() {
   const d = await r.json();
   if (d.error) return;
 
-  populateSelect('f-category', d.categories, 'All Categories');
+  populateCategoryMS(d.categories);
   populateSelect('f-area', d.areas, 'All Areas');
   populateSelect('f-dept', d.depts, 'All Departments');
   populateSelect('f-subdept', d.subDepts, 'All Sub-Depts');
@@ -8287,14 +8302,16 @@ function removeFilterTag(btn) {
   if (key === 'area' && currentUser && !currentUser.isAdmin && currentUser.area) return;
   const idMap = { category: 'f-category', area: 'f-area', store: 'f-store', dept: 'f-dept', subDept: 'f-subdept', cls: 'f-cls', supplier: 'f-supplier', poType: 'f-potype' };
   const sel = document.getElementById(idMap[key]);
-  if (sel) sel.value = '';
+  if (sel && 'value' in sel) sel.value = '';
+  if (key === 'category') resetCategoryMS();
   applyFilter(key, '');
 }
 
 function clearFilters() {
   activeFilters = {};
-  ['f-category','f-store','f-dept','f-subdept','f-cls','f-supplier','f-potype']
+  ['f-store','f-dept','f-subdept','f-cls','f-supplier','f-potype']
     .forEach(id => { const el = document.getElementById(id); if (el) el.value = ''; });
+  resetCategoryMS();
   // Non-admin: keep area locked
   if (currentUser && !currentUser.isAdmin && currentUser.area) {
     activeFilters.area = currentUser.area;
@@ -8324,6 +8341,60 @@ function filterQuery() {
   if (authToken) params.set('token', authToken);
   return params.toString() ? '?' + params.toString() : '';
 }
+
+// ─── Category multi-select ──────────────────────────────────────────────────
+function populateCategoryMS(cats) {
+  const list = document.getElementById('f-category-list');
+  if (!list) return;
+  list.innerHTML = '';
+  (cats || []).forEach(function (v) {
+    const row = document.createElement('label');
+    row.className = 'cat-ms-row';
+    row.style.cssText = 'display:flex;align-items:center;gap:8px;padding:6px 12px;cursor:pointer;font-size:12px;color:#e6edf3;';
+    const safe = String(v).replace(/"/g, '&quot;');
+    row.innerHTML = '<input type="checkbox" class="catchk" value="' + safe + '" onchange="onCategoryChange()"><span>' + String(v) + '</span>';
+    list.appendChild(row);
+  });
+  resetCategoryMS();
+}
+function selectedCategories() {
+  return Array.prototype.slice.call(document.querySelectorAll('#f-category-list input.catchk:checked')).map(function (c) { return c.value; });
+}
+function updateCategoryLabel(sel) {
+  const btn = document.getElementById('f-category-btn');
+  if (!btn) return;
+  if (!sel || sel.length === 0) btn.textContent = 'All Categories';
+  else if (sel.length <= 2) btn.textContent = sel.join(', ');
+  else btn.textContent = sel.length + ' categories';
+}
+function onCategoryChange() {
+  const sel = selectedCategories();
+  updateCategoryLabel(sel);
+  applyFilter('category', sel.join(','));
+}
+function resetCategoryMS() {
+  Array.prototype.slice.call(document.querySelectorAll('#f-category-list input.catchk')).forEach(function (c) { c.checked = false; });
+  updateCategoryLabel([]);
+}
+function toggleCategoryPop(e) {
+  if (e) e.stopPropagation();
+  const pop = document.getElementById('f-category-pop');
+  if (!pop) return;
+  pop.style.display = (pop.style.display === 'block') ? 'none' : 'block';
+}
+function filterCategoryPop(q) {
+  q = (q || '').toLowerCase();
+  Array.prototype.slice.call(document.querySelectorAll('#f-category-list .cat-ms-row')).forEach(function (row) {
+    row.style.display = row.textContent.toLowerCase().indexOf(q) >= 0 ? 'flex' : 'none';
+  });
+}
+document.addEventListener('click', function (e) {
+  const ms = document.getElementById('f-category-ms');
+  if (ms && !ms.contains(e.target)) {
+    const pop = document.getElementById('f-category-pop');
+    if (pop) pop.style.display = 'none';
+  }
+});
 
 // ─── KPIs ─────────────────────────────────────────────────────────────────────
 async function loadKPIs() {
