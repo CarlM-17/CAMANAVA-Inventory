@@ -6411,6 +6411,7 @@ body, .app-shell { font-size: 14px; }
           <div class="section-actions">
             <input type="text" class="table-search" placeholder="Search store..." oninput="searchTable('risk-matrix-table',this.value)"/>
             <button class="btn btn-sm" onclick="exportStoreRiskExcel()">⬇ Export Excel</button>
+            <button class="btn btn-sm" id="store-risk-png-btn" onclick="exportStoreRiskPNG()">📷 Export PNG</button>
           </div>
         </div>
         <div class="table-wrap" style="max-height:520px;">
@@ -6959,6 +6960,7 @@ body, .app-shell { font-size: 14px; }
             <input type="text" class="table-search" placeholder="Search supplier..." oninput="searchTable('supplier-risk-table',this.value)"/>
             <button type="button" class="btn btn-sm" onclick="exportSupplierRiskExcel('summary')">⬇ Export Supplier only</button>
             <button type="button" class="btn btn-sm" onclick="exportSupplierRiskExcel('detail')">⬇ Export Supplier with SKU</button>
+            <button type="button" class="btn btn-sm" id="supplier-risk-png-btn" onclick="exportSupplierRiskPNG()">📷 Export PNG</button>
           </div>
         </div>
         <div class="table-wrap" style="max-height:480px;">
@@ -11814,6 +11816,159 @@ function loadHtml2Canvas() {
     document.head.appendChild(s);
   });
 }
+// Risk-matrix PNG colour bands — same thresholds as the Excel export
+function _riskBand(p, which) {
+  if (p == null) return 'background:#fff;color:#333';
+  const thr = which === 'critical' ? [20, 10]
+            : which === 'oos'     ? [10, 5]
+            : which === 'over'    ? [30, 15]
+            : /* dead */            [10, 5];
+  if (p >= thr[0]) return 'background:#FFCDD2;color:#B71C1C';
+  if (p >= thr[1]) return 'background:#FFF3C4;color:#8D6E00';
+  return 'background:#C8E6C9;color:#1B5E20';
+}
+function _riskBandDC(d) {
+  if (d == null) return 'background:#fff;color:#333';
+  if (d < 7 || d > 90) return 'background:#FFCDD2;color:#B71C1C';
+  if (d < 15 || d > 60) return 'background:#FFF3C4;color:#8D6E00';
+  return 'background:#C8E6C9;color:#1B5E20';
+}
+
+async function exportSupplierRiskPNG() {
+  const btn = document.getElementById('supplier-risk-png-btn');
+  const orig = btn ? btn.innerHTML : null;
+  if (btn) { btn.innerHTML = '⏳ Capturing...'; btn.disabled = true; }
+  try {
+    await loadHtml2Canvas();
+    if (!supplierRiskData || !supplierRiskData.length) throw new Error('No data loaded');
+    const DG = '#1b5e20', G = '#107a3f';
+    const fmt = (n) => n == null ? '—' : Number(n).toLocaleString('en-US');
+    const fmtP = (p) => p == null ? '—' : (Number(p).toFixed(1) + '%');
+    const trh = 'color:#fff;background:' + DG + ';padding:10px 12px;font-weight:700;border:1px solid rgba(0,0,0,0.25);font-size:15px;';
+    const th  = 'color:#fff;background:' + G  + ';padding:8px 10px;font-weight:600;border:1px solid rgba(0,0,0,0.2);font-size:12px;text-align:center;';
+    const td  = 'padding:7px 10px;border:1px solid #cfd8dc;font-size:12px;color:#1f2328;background:#fff;';
+    const tdN = td + 'text-align:right;font-family:ui-monospace,Consolas,monospace;';
+    const tdPill = td + 'text-align:center;font-weight:700;';
+    const today = new Date().toLocaleDateString('en-US', { year: 'numeric', month: 'long', day: 'numeric' });
+    const storeCode = (activeFilters && activeFilters.store || '').toString().trim();
+    let scope = 'CAMANAVA';
+    if (storeCode) {
+      const match = (tableData && tableData.stores || []).find(s => String(s.storeNumber) === storeCode);
+      scope = match ? storeCode + ' - ' + match.storeName : storeCode;
+    }
+    const catsLabel = supplierRiskAllCats ? 'All categories' : RISK_MATRIX_CATEGORIES;
+    const headers = ['Supplier','SKUs','Inv Value','P8 Ave/Week','Days Cover','Critical %','OOS %','Overstock %','Dead %','Lost Sales/Wk'];
+    const bodyRows = supplierRiskData.map(s => '<tr>' +
+      '<td style="' + td + '">' + esc(s.supplierName || '') + '</td>' +
+      '<td style="' + tdN + '">' + fmt(s.totalSKUs) + '</td>' +
+      '<td style="' + tdN + 'color:#1B5E20;font-weight:700;">₱' + fmt(Math.round(s.totalValue || 0)) + '</td>' +
+      '<td style="' + tdN + '">' + fmt(Math.round(s.totalP8Ave || 0)) + '</td>' +
+      '<td style="' + tdPill + _riskBandDC(s.daysCover) + '">' + (s.daysCover == null ? '—' : Math.round(s.daysCover) + 'd') + '</td>' +
+      '<td style="' + tdPill + _riskBand(s.criticalPct, 'critical') + '">' + fmtP(s.criticalPct) + '</td>' +
+      '<td style="' + tdPill + _riskBand(s.oosPct, 'oos') + '">' + fmtP(s.oosPct) + '</td>' +
+      '<td style="' + tdPill + _riskBand(s.overstockPct, 'over') + '">' + fmtP(s.overstockPct) + '</td>' +
+      '<td style="' + tdPill + _riskBand(s.deadPct, 'dead') + '">' + fmtP(s.deadPct) + '</td>' +
+      '<td style="' + tdN + 'color:#B71C1C;font-weight:700;">₱' + fmt(Math.round(s.totalLostSales || 0)) + '</td>' +
+    '</tr>').join('');
+    const wrap = document.createElement('div');
+    wrap.style.cssText = 'position:fixed;left:-20000px;top:0;background:#fff;padding:20px;font-family:system-ui,-apple-system,Segoe UI,sans-serif;';
+    wrap.innerHTML =
+      '<div style="' + trh + 'text-align:center;">' + esc(scope) + ' Supplier Risk Matrix</div>' +
+      '<div style="padding:8px 10px;background:#fff;color:#444;font-style:italic;font-size:12px;text-align:center;border:1px solid #cfd8dc;border-top:none;">' +
+        'As of ' + today + '  |  Scope: ' + esc(scope) + '  |  Categories: ' + esc(catsLabel) + '  |  ' + supplierRiskData.length + ' suppliers' +
+      '</div>' +
+      '<table style="border-collapse:collapse;margin-top:0;">' +
+        '<thead><tr>' + headers.map(h => '<th style="' + th + '">' + esc(h) + '</th>').join('') + '</tr></thead>' +
+        '<tbody>' + bodyRows + '</tbody>' +
+      '</table>';
+    document.body.appendChild(wrap);
+    try {
+      const canvas = await window.html2canvas(wrap, { backgroundColor: '#ffffff', scale: 2, useCORS: true, logging: false });
+      canvas.toBlob(blob => {
+        if (!blob) { alert('Could not build image'); return; }
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        const today2 = new Date().toISOString().split('T')[0];
+        const safeScope = scope.replace(/[^A-Za-z0-9 _-]/g, '').replace(/\\s+/g, '_');
+        a.href = url;
+        a.download = safeScope + '_Supplier_Risk_' + today2 + '.png';
+        document.body.appendChild(a); a.click(); a.remove();
+        URL.revokeObjectURL(url);
+      }, 'image/png');
+    } finally {
+      document.body.removeChild(wrap);
+    }
+  } catch (e) {
+    alert('PNG export failed: ' + e.message);
+  } finally {
+    setTimeout(() => { if (btn) { btn.innerHTML = orig || '📷 Export PNG'; btn.disabled = false; } }, 800);
+  }
+}
+
+async function exportStoreRiskPNG() {
+  const btn = document.getElementById('store-risk-png-btn');
+  const orig = btn ? btn.innerHTML : null;
+  if (btn) { btn.innerHTML = '⏳ Capturing...'; btn.disabled = true; }
+  try {
+    await loadHtml2Canvas();
+    if (!riskMatrixData || !riskMatrixData.length) throw new Error('No data loaded');
+    const DG = '#1b5e20', G = '#107a3f';
+    const fmt = (n) => n == null ? '—' : Number(n).toLocaleString('en-US');
+    const fmtP = (p) => p == null ? '—' : (Number(p).toFixed(1) + '%');
+    const trh = 'color:#fff;background:' + DG + ';padding:10px 12px;font-weight:700;border:1px solid rgba(0,0,0,0.25);font-size:15px;';
+    const th  = 'color:#fff;background:' + G  + ';padding:8px 10px;font-weight:600;border:1px solid rgba(0,0,0,0.2);font-size:12px;text-align:center;';
+    const td  = 'padding:7px 10px;border:1px solid #cfd8dc;font-size:12px;color:#1f2328;background:#fff;';
+    const tdN = td + 'text-align:right;font-family:ui-monospace,Consolas,monospace;';
+    const tdPill = td + 'text-align:center;font-weight:700;';
+    const today = new Date().toLocaleDateString('en-US', { year: 'numeric', month: 'long', day: 'numeric' });
+    const scope = 'CAMANAVA';
+    const headers = ['Store #','Store Name','Area','SKUs','Days Cover','Critical %','OOS %','Overstock %','Dead %','Lost Sales/Wk'];
+    const bodyRows = riskMatrixData.map(s => '<tr>' +
+      '<td style="' + td + 'font-family:ui-monospace,Consolas,monospace;font-weight:700;">' + esc(s.storeNumber) + '</td>' +
+      '<td style="' + td + '">' + esc(s.storeName || '') + '</td>' +
+      '<td style="' + td + '">' + esc(s.area || '') + '</td>' +
+      '<td style="' + tdN + '">' + fmt(s.totalSKUs) + '</td>' +
+      '<td style="' + tdPill + _riskBandDC(s.daysCover) + '">' + (s.daysCover == null ? '—' : Math.round(s.daysCover) + 'd') + '</td>' +
+      '<td style="' + tdPill + _riskBand(s.criticalPct, 'critical') + '">' + fmtP(s.criticalPct) + '</td>' +
+      '<td style="' + tdPill + _riskBand(s.oosPct, 'oos') + '">' + fmtP(s.oosPct) + '</td>' +
+      '<td style="' + tdPill + _riskBand(s.overstockPct, 'over') + '">' + fmtP(s.overstockPct) + '</td>' +
+      '<td style="' + tdPill + _riskBand(s.deadPct, 'dead') + '">' + fmtP(s.deadPct) + '</td>' +
+      '<td style="' + tdN + 'color:#B71C1C;font-weight:700;">₱' + fmt(Math.round(s.totalLostSales || 0)) + '</td>' +
+    '</tr>').join('');
+    const wrap = document.createElement('div');
+    wrap.style.cssText = 'position:fixed;left:-20000px;top:0;background:#fff;padding:20px;font-family:system-ui,-apple-system,Segoe UI,sans-serif;';
+    wrap.innerHTML =
+      '<div style="' + trh + 'text-align:center;">' + scope + ' Store Risk Matrix</div>' +
+      '<div style="padding:8px 10px;background:#fff;color:#444;font-style:italic;font-size:12px;text-align:center;border:1px solid #cfd8dc;border-top:none;">' +
+        'As of ' + today + '  |  Scope: ' + scope + '  |  Categories: ' + RISK_MATRIX_CATEGORIES + '  |  ' + riskMatrixData.length + ' stores' +
+      '</div>' +
+      '<table style="border-collapse:collapse;margin-top:0;">' +
+        '<thead><tr>' + headers.map(h => '<th style="' + th + '">' + esc(h) + '</th>').join('') + '</tr></thead>' +
+        '<tbody>' + bodyRows + '</tbody>' +
+      '</table>';
+    document.body.appendChild(wrap);
+    try {
+      const canvas = await window.html2canvas(wrap, { backgroundColor: '#ffffff', scale: 2, useCORS: true, logging: false });
+      canvas.toBlob(blob => {
+        if (!blob) { alert('Could not build image'); return; }
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        const today2 = new Date().toISOString().split('T')[0];
+        a.href = url;
+        a.download = 'CAMANAVA_Store_Risk_' + today2 + '.png';
+        document.body.appendChild(a); a.click(); a.remove();
+        URL.revokeObjectURL(url);
+      }, 'image/png');
+    } finally {
+      document.body.removeChild(wrap);
+    }
+  } catch (e) {
+    alert('PNG export failed: ' + e.message);
+  } finally {
+    setTimeout(() => { if (btn) { btn.innerHTML = orig || '📷 Export PNG'; btn.disabled = false; } }, 800);
+  }
+}
+
 async function exportTop300AnalyticsJPG() {
   const btn = document.getElementById('top300-jpg-btn');
   const orig = btn ? btn.innerHTML : null;
