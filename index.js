@@ -11824,21 +11824,22 @@ function _riskPill(p, which) {
             : which === 'oos'     ? [10, 5]
             : which === 'over'    ? [30, 15]
             : /* dead */            [10, 5];
-  if (p >= thr[0]) return ['#f8c7cc', '#b71c1c', '🔴']; // red
-  if (p >= thr[1]) return ['#f9d692', '#8d6e00', '🟡']; // amber
-  return ['#c8e6c9', '#1b5e20', '🟢']; // green
+  if (p >= thr[0]) return ['#f8c7cc', '#b71c1c', '#e53935']; // red
+  if (p >= thr[1]) return ['#f9d692', '#8d6e00', '#f5b301']; // amber
+  return ['#c8e6c9', '#1b5e20', '#2e7d32']; // green
 }
 function _riskPillDC(d) {
   if (d == null) return ['#eceff1', '#546e7a', ''];
-  if (d < 7 || d > 90) return ['#f8c7cc', '#b71c1c', '🔴'];
-  if (d < 15 || d > 60) return ['#f9d692', '#8d6e00', '🟡'];
-  return ['#c8e6c9', '#1b5e20', '🟢'];
+  if (d < 7 || d > 90) return ['#f8c7cc', '#b71c1c', '#e53935'];
+  if (d < 15 || d > 60) return ['#f9d692', '#8d6e00', '#f5b301'];
+  return ['#c8e6c9', '#1b5e20', '#2e7d32'];
 }
 function _pillCell(text, pill, tdBase) {
-  const [bg, fg, dot] = pill;
+  const [bg, fg, dotColor] = pill;
   const pillStyle = 'display:inline-block;background:' + bg + ';color:' + fg + ';border-radius:999px;padding:4px 14px;font-weight:700;font-size:12px;min-width:60px;text-align:center;';
+  const dot = dotColor ? '<span style="display:inline-block;width:9px;height:9px;border-radius:50%;background:' + dotColor + ';margin-right:6px;vertical-align:middle;"></span>' : '';
   return '<td style="' + tdBase + 'text-align:center;">' +
-    '<span style="' + pillStyle + '">' + (dot ? dot + ' ' : '') + text + '</span>' +
+    '<span style="' + pillStyle + '">' + dot + '<span style="vertical-align:middle;">' + text + '</span></span>' +
   '</td>';
 }
 
@@ -11936,16 +11937,15 @@ async function exportStoreRiskPNG() {
     const tdN = td + 'text-align:right;font-family:ui-monospace,Consolas,monospace;';
     const today = new Date().toLocaleDateString('en-US', { year: 'numeric', month: 'long', day: 'numeric' });
     const scope = 'CAMANAVA';
-    const areaPill = 'display:inline-block;background:#0d3321;color:#fff;border-radius:999px;padding:4px 14px;font-weight:600;font-size:12px;';
     const headers = [
-      ['Store #', th],['Store Name', th],['Area', thC],['SKUs', thN],
+      ['Store #', th],['Store Name', th],['Area', th],['SKUs', thN],
       ['Days Cover', thC],['Critical %', thC],['OOS %', thC],
       ['Overstock %', thC],['Dead %', thC],['Lost Sales/Wk', thN]
     ];
     const bodyRows = riskMatrixData.map(s => '<tr>' +
       '<td style="' + td + 'font-family:ui-monospace,Consolas,monospace;">' + esc(s.storeNumber) + '</td>' +
       '<td style="' + td + '">' + esc(s.storeName || '') + '</td>' +
-      '<td style="' + td + 'text-align:center;"><span style="' + areaPill + '">' + esc(s.area || '') + '</span></td>' +
+      '<td style="' + td + 'font-weight:500;">' + esc(s.area || '') + '</td>' +
       '<td style="' + tdN + '">' + fmt(s.totalSKUs) + '</td>' +
       _pillCell(s.daysCover == null ? '—' : Math.round(s.daysCover) + 'd', _riskPillDC(s.daysCover), td) +
       _pillCell(fmtP(s.criticalPct), _riskPill(s.criticalPct, 'critical'), td) +
