@@ -2255,10 +2255,10 @@ app.get('/api/stores/export-risk-xlsx', async (req, res) => {
     const DARK_GREEN = 'FF1B5E20';
     const thin = { style: 'thin', color: { argb: 'FFBDBDBD' } };
     const border = { top: thin, bottom: thin, left: thin, right: thin };
-    const bandCrit = p => p == null ? null : (p >= 20 ? 'FFFFCDD2' : p >= 10 ? 'FFFFF3C4' : 'FFC8E6C9');
-    const bandOos = p => p == null ? null : (p >= 10 ? 'FFFFCDD2' : p >= 5 ? 'FFFFF3C4' : 'FFC8E6C9');
-    const bandOver = p => p == null ? null : (p >= 30 ? 'FFFFCDD2' : p >= 15 ? 'FFFFF3C4' : 'FFC8E6C9');
-    const bandDead = p => p == null ? null : (p >= 10 ? 'FFFFCDD2' : p >= 5 ? 'FFFFF3C4' : 'FFC8E6C9');
+    const bandCrit = p => p == null ? null : (p > 10 ? 'FFFFCDD2' : p >= 5 ? 'FFFFF3C4' : 'FFC8E6C9');
+    const bandOos = p => p == null ? null : (p > 7 ? 'FFFFCDD2' : p >= 3 ? 'FFFFF3C4' : 'FFC8E6C9');
+    const bandOver = p => p == null ? null : (p > 20 ? 'FFFFCDD2' : p >= 10 ? 'FFFFF3C4' : 'FFC8E6C9');
+    const bandDead = p => p == null ? null : (p > 7 ? 'FFFFCDD2' : p >= 3 ? 'FFFFF3C4' : 'FFC8E6C9');
     const bandDC = d => d == null ? null : (d < 7 || d > 90 ? 'FFFFCDD2' : d < 15 || d > 60 ? 'FFFFF3C4' : 'FFC8E6C9');
 
     const wb = new ExcelJS.Workbook();
@@ -2433,10 +2433,10 @@ app.get('/api/suppliers/export-risk-xlsx', async (req, res) => {
     const DARK_GREEN = 'FF1B5E20', TEAL = 'FF1B7F78';
     const thin = { style: 'thin', color: { argb: 'FFBDBDBD' } };
     const border = { top: thin, bottom: thin, left: thin, right: thin };
-    const bandCrit = p => p == null ? null : (p >= 20 ? 'FFFFCDD2' : p >= 10 ? 'FFFFF3C4' : 'FFC8E6C9');
-    const bandOos = p => p == null ? null : (p >= 10 ? 'FFFFCDD2' : p >= 5 ? 'FFFFF3C4' : 'FFC8E6C9');
-    const bandOver = p => p == null ? null : (p >= 30 ? 'FFFFCDD2' : p >= 15 ? 'FFFFF3C4' : 'FFC8E6C9');
-    const bandDead = p => p == null ? null : (p >= 10 ? 'FFFFCDD2' : p >= 5 ? 'FFFFF3C4' : 'FFC8E6C9');
+    const bandCrit = p => p == null ? null : (p > 10 ? 'FFFFCDD2' : p >= 5 ? 'FFFFF3C4' : 'FFC8E6C9');
+    const bandOos = p => p == null ? null : (p > 7 ? 'FFFFCDD2' : p >= 3 ? 'FFFFF3C4' : 'FFC8E6C9');
+    const bandOver = p => p == null ? null : (p > 20 ? 'FFFFCDD2' : p >= 10 ? 'FFFFF3C4' : 'FFC8E6C9');
+    const bandDead = p => p == null ? null : (p > 7 ? 'FFFFCDD2' : p >= 3 ? 'FFFFF3C4' : 'FFC8E6C9');
     const bandDC = d => d == null ? null : (d < 7 || d > 90 ? 'FFFFCDD2' : d < 15 || d > 60 ? 'FFFFF3C4' : 'FFC8E6C9');
 
     const wb = new ExcelJS.Workbook();
@@ -11818,13 +11818,14 @@ function loadHtml2Canvas() {
 }
 // Risk-matrix PNG colour bands — match the on-screen pill colours
 // Returns [fill, text, dotEmoji] so the PNG mirrors the live table's look.
+// Same thresholds the live app's riskPill() uses: >high red, >=med amber, else green.
 function _riskPill(p, which) {
   if (p == null) return ['#eceff1', '#546e7a', ''];
-  const thr = which === 'critical' ? [20, 10]
-            : which === 'oos'     ? [10, 5]
-            : which === 'over'    ? [30, 15]
-            : /* dead */            [10, 5];
-  if (p >= thr[0]) return ['#f8c7cc', '#b71c1c', '#e53935']; // red
+  const thr = which === 'critical' ? [10, 5]
+            : which === 'oos'     ? [7, 3]
+            : which === 'over'    ? [20, 10]
+            : /* dead */            [7, 3];
+  if (p > thr[0]) return ['#f8c7cc', '#b71c1c', '#e53935']; // red
   if (p >= thr[1]) return ['#f9d692', '#8d6e00', '#f5b301']; // amber
   return ['#c8e6c9', '#1b5e20', '#2e7d32']; // green
 }
