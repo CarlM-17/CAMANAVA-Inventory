@@ -11816,22 +11816,30 @@ function loadHtml2Canvas() {
     document.head.appendChild(s);
   });
 }
-// Risk-matrix PNG colour bands — same thresholds as the Excel export
-function _riskBand(p, which) {
-  if (p == null) return 'background:#fff;color:#333';
+// Risk-matrix PNG colour bands — match the on-screen pill colours
+// Returns [fill, text, dotEmoji] so the PNG mirrors the live table's look.
+function _riskPill(p, which) {
+  if (p == null) return ['#eceff1', '#546e7a', ''];
   const thr = which === 'critical' ? [20, 10]
             : which === 'oos'     ? [10, 5]
             : which === 'over'    ? [30, 15]
             : /* dead */            [10, 5];
-  if (p >= thr[0]) return 'background:#FFCDD2;color:#B71C1C';
-  if (p >= thr[1]) return 'background:#FFF3C4;color:#8D6E00';
-  return 'background:#C8E6C9;color:#1B5E20';
+  if (p >= thr[0]) return ['#f8c7cc', '#b71c1c', '🔴']; // red
+  if (p >= thr[1]) return ['#f9d692', '#8d6e00', '🟡']; // amber
+  return ['#c8e6c9', '#1b5e20', '🟢']; // green
 }
-function _riskBandDC(d) {
-  if (d == null) return 'background:#fff;color:#333';
-  if (d < 7 || d > 90) return 'background:#FFCDD2;color:#B71C1C';
-  if (d < 15 || d > 60) return 'background:#FFF3C4;color:#8D6E00';
-  return 'background:#C8E6C9;color:#1B5E20';
+function _riskPillDC(d) {
+  if (d == null) return ['#eceff1', '#546e7a', ''];
+  if (d < 7 || d > 90) return ['#f8c7cc', '#b71c1c', '🔴'];
+  if (d < 15 || d > 60) return ['#f9d692', '#8d6e00', '🟡'];
+  return ['#c8e6c9', '#1b5e20', '🟢'];
+}
+function _pillCell(text, pill, tdBase) {
+  const [bg, fg, dot] = pill;
+  const pillStyle = 'display:inline-block;background:' + bg + ';color:' + fg + ';border-radius:999px;padding:4px 14px;font-weight:700;font-size:12px;min-width:60px;text-align:center;';
+  return '<td style="' + tdBase + 'text-align:center;">' +
+    '<span style="' + pillStyle + '">' + (dot ? dot + ' ' : '') + text + '</span>' +
+  '</td>';
 }
 
 async function exportSupplierRiskPNG() {
@@ -11841,14 +11849,15 @@ async function exportSupplierRiskPNG() {
   try {
     await loadHtml2Canvas();
     if (!supplierRiskData || !supplierRiskData.length) throw new Error('No data loaded');
-    const DG = '#1b5e20', G = '#107a3f';
+    const HDR = '#0d3321';
+    const BODY = '#f4f0e4';
     const fmt = (n) => n == null ? '—' : Number(n).toLocaleString('en-US');
     const fmtP = (p) => p == null ? '—' : (Number(p).toFixed(1) + '%');
-    const trh = 'color:#fff;background:' + DG + ';padding:10px 12px;font-weight:700;border:1px solid rgba(0,0,0,0.25);font-size:15px;';
-    const th  = 'color:#fff;background:' + G  + ';padding:8px 10px;font-weight:600;border:1px solid rgba(0,0,0,0.2);font-size:12px;text-align:center;';
-    const td  = 'padding:7px 10px;border:1px solid #cfd8dc;font-size:12px;color:#1f2328;background:#fff;';
+    const th  = 'color:#fff;background:' + HDR + ';padding:12px 14px;font-weight:600;font-size:12px;letter-spacing:0.08em;text-transform:uppercase;text-align:left;border-bottom:1px solid rgba(255,255,255,0.1);';
+    const thN = th + 'text-align:right;';
+    const thC = th + 'text-align:center;';
+    const td  = 'padding:10px 14px;font-size:13px;color:#1f2328;background:' + BODY + ';border-bottom:1px solid #e3ddc8;';
     const tdN = td + 'text-align:right;font-family:ui-monospace,Consolas,monospace;';
-    const tdPill = td + 'text-align:center;font-weight:700;';
     const today = new Date().toLocaleDateString('en-US', { year: 'numeric', month: 'long', day: 'numeric' });
     const storeCode = (activeFilters && activeFilters.store || '').toString().trim();
     let scope = 'CAMANAVA';
@@ -11857,28 +11866,32 @@ async function exportSupplierRiskPNG() {
       scope = match ? storeCode + ' - ' + match.storeName : storeCode;
     }
     const catsLabel = supplierRiskAllCats ? 'All categories' : RISK_MATRIX_CATEGORIES;
-    const headers = ['Supplier','SKUs','Inv Value','P8 Ave/Week','Days Cover','Critical %','OOS %','Overstock %','Dead %','Lost Sales/Wk'];
+    const headers = [
+      ['Supplier', th],['SKUs', thN],['Inv Value', thN],['P8 Ave/Week', thN],
+      ['Days Cover', thC],['Critical %', thC],['OOS %', thC],
+      ['Overstock %', thC],['Dead %', thC],['Lost Sales/Wk', thN]
+    ];
     const bodyRows = supplierRiskData.map(s => '<tr>' +
-      '<td style="' + td + '">' + esc(s.supplierName || '') + '</td>' +
+      '<td style="' + td + 'font-weight:500;letter-spacing:0.02em;">' + esc(s.supplierName || '') + '</td>' +
       '<td style="' + tdN + '">' + fmt(s.totalSKUs) + '</td>' +
       '<td style="' + tdN + 'color:#1B5E20;font-weight:700;">₱' + fmt(Math.round(s.totalValue || 0)) + '</td>' +
       '<td style="' + tdN + '">' + fmt(Math.round(s.totalP8Ave || 0)) + '</td>' +
-      '<td style="' + tdPill + _riskBandDC(s.daysCover) + '">' + (s.daysCover == null ? '—' : Math.round(s.daysCover) + 'd') + '</td>' +
-      '<td style="' + tdPill + _riskBand(s.criticalPct, 'critical') + '">' + fmtP(s.criticalPct) + '</td>' +
-      '<td style="' + tdPill + _riskBand(s.oosPct, 'oos') + '">' + fmtP(s.oosPct) + '</td>' +
-      '<td style="' + tdPill + _riskBand(s.overstockPct, 'over') + '">' + fmtP(s.overstockPct) + '</td>' +
-      '<td style="' + tdPill + _riskBand(s.deadPct, 'dead') + '">' + fmtP(s.deadPct) + '</td>' +
+      _pillCell(s.daysCover == null ? '—' : Math.round(s.daysCover) + 'd', _riskPillDC(s.daysCover), td) +
+      _pillCell(fmtP(s.criticalPct), _riskPill(s.criticalPct, 'critical'), td) +
+      _pillCell(fmtP(s.oosPct), _riskPill(s.oosPct, 'oos'), td) +
+      _pillCell(fmtP(s.overstockPct), _riskPill(s.overstockPct, 'over'), td) +
+      _pillCell(fmtP(s.deadPct), _riskPill(s.deadPct, 'dead'), td) +
       '<td style="' + tdN + 'color:#B71C1C;font-weight:700;">₱' + fmt(Math.round(s.totalLostSales || 0)) + '</td>' +
     '</tr>').join('');
     const wrap = document.createElement('div');
-    wrap.style.cssText = 'position:fixed;left:-20000px;top:0;background:#fff;padding:20px;font-family:system-ui,-apple-system,Segoe UI,sans-serif;';
+    wrap.style.cssText = 'position:fixed;left:-20000px;top:0;background:#fff;padding:0;font-family:system-ui,-apple-system,Segoe UI,sans-serif;';
     wrap.innerHTML =
-      '<div style="' + trh + 'text-align:center;">' + esc(scope) + ' Supplier Risk Matrix</div>' +
-      '<div style="padding:8px 10px;background:#fff;color:#444;font-style:italic;font-size:12px;text-align:center;border:1px solid #cfd8dc;border-top:none;">' +
-        'As of ' + today + '  |  Scope: ' + esc(scope) + '  |  Categories: ' + esc(catsLabel) + '  |  ' + supplierRiskData.length + ' suppliers' +
+      '<div style="background:#fff;padding:14px 18px 10px;border-bottom:1px solid #e3ddc8;">' +
+        '<div style="font-size:16px;font-weight:700;color:#1f2328;letter-spacing:0.02em;">📊 ' + esc(scope) + ' Supplier Risk Matrix</div>' +
+        '<div style="font-size:11px;color:#6b6b6b;margin-top:4px;">As of ' + today + '  &middot;  Categories: ' + esc(catsLabel) + '  &middot;  ' + supplierRiskData.length + ' suppliers</div>' +
       '</div>' +
-      '<table style="border-collapse:collapse;margin-top:0;">' +
-        '<thead><tr>' + headers.map(h => '<th style="' + th + '">' + esc(h) + '</th>').join('') + '</tr></thead>' +
+      '<table style="border-collapse:collapse;width:100%;background:' + BODY + ';">' +
+        '<thead><tr>' + headers.map(([h, s]) => '<th style="' + s + '">' + esc(h) + '</th>').join('') + '</tr></thead>' +
         '<tbody>' + bodyRows + '</tbody>' +
       '</table>';
     document.body.appendChild(wrap);
@@ -11912,38 +11925,44 @@ async function exportStoreRiskPNG() {
   try {
     await loadHtml2Canvas();
     if (!riskMatrixData || !riskMatrixData.length) throw new Error('No data loaded');
-    const DG = '#1b5e20', G = '#107a3f';
+    const HDR = '#0d3321';
+    const BODY = '#f4f0e4';
     const fmt = (n) => n == null ? '—' : Number(n).toLocaleString('en-US');
     const fmtP = (p) => p == null ? '—' : (Number(p).toFixed(1) + '%');
-    const trh = 'color:#fff;background:' + DG + ';padding:10px 12px;font-weight:700;border:1px solid rgba(0,0,0,0.25);font-size:15px;';
-    const th  = 'color:#fff;background:' + G  + ';padding:8px 10px;font-weight:600;border:1px solid rgba(0,0,0,0.2);font-size:12px;text-align:center;';
-    const td  = 'padding:7px 10px;border:1px solid #cfd8dc;font-size:12px;color:#1f2328;background:#fff;';
+    const th  = 'color:#fff;background:' + HDR + ';padding:12px 14px;font-weight:600;font-size:12px;letter-spacing:0.08em;text-transform:uppercase;text-align:left;border-bottom:1px solid rgba(255,255,255,0.1);';
+    const thN = th + 'text-align:right;';
+    const thC = th + 'text-align:center;';
+    const td  = 'padding:10px 14px;font-size:13px;color:#1f2328;background:' + BODY + ';border-bottom:1px solid #e3ddc8;';
     const tdN = td + 'text-align:right;font-family:ui-monospace,Consolas,monospace;';
-    const tdPill = td + 'text-align:center;font-weight:700;';
     const today = new Date().toLocaleDateString('en-US', { year: 'numeric', month: 'long', day: 'numeric' });
     const scope = 'CAMANAVA';
-    const headers = ['Store #','Store Name','Area','SKUs','Days Cover','Critical %','OOS %','Overstock %','Dead %','Lost Sales/Wk'];
+    const areaPill = 'display:inline-block;background:#0d3321;color:#fff;border-radius:999px;padding:4px 14px;font-weight:600;font-size:12px;';
+    const headers = [
+      ['Store #', th],['Store Name', th],['Area', thC],['SKUs', thN],
+      ['Days Cover', thC],['Critical %', thC],['OOS %', thC],
+      ['Overstock %', thC],['Dead %', thC],['Lost Sales/Wk', thN]
+    ];
     const bodyRows = riskMatrixData.map(s => '<tr>' +
-      '<td style="' + td + 'font-family:ui-monospace,Consolas,monospace;font-weight:700;">' + esc(s.storeNumber) + '</td>' +
+      '<td style="' + td + 'font-family:ui-monospace,Consolas,monospace;">' + esc(s.storeNumber) + '</td>' +
       '<td style="' + td + '">' + esc(s.storeName || '') + '</td>' +
-      '<td style="' + td + '">' + esc(s.area || '') + '</td>' +
+      '<td style="' + td + 'text-align:center;"><span style="' + areaPill + '">' + esc(s.area || '') + '</span></td>' +
       '<td style="' + tdN + '">' + fmt(s.totalSKUs) + '</td>' +
-      '<td style="' + tdPill + _riskBandDC(s.daysCover) + '">' + (s.daysCover == null ? '—' : Math.round(s.daysCover) + 'd') + '</td>' +
-      '<td style="' + tdPill + _riskBand(s.criticalPct, 'critical') + '">' + fmtP(s.criticalPct) + '</td>' +
-      '<td style="' + tdPill + _riskBand(s.oosPct, 'oos') + '">' + fmtP(s.oosPct) + '</td>' +
-      '<td style="' + tdPill + _riskBand(s.overstockPct, 'over') + '">' + fmtP(s.overstockPct) + '</td>' +
-      '<td style="' + tdPill + _riskBand(s.deadPct, 'dead') + '">' + fmtP(s.deadPct) + '</td>' +
+      _pillCell(s.daysCover == null ? '—' : Math.round(s.daysCover) + 'd', _riskPillDC(s.daysCover), td) +
+      _pillCell(fmtP(s.criticalPct), _riskPill(s.criticalPct, 'critical'), td) +
+      _pillCell(fmtP(s.oosPct), _riskPill(s.oosPct, 'oos'), td) +
+      _pillCell(fmtP(s.overstockPct), _riskPill(s.overstockPct, 'over'), td) +
+      _pillCell(fmtP(s.deadPct), _riskPill(s.deadPct, 'dead'), td) +
       '<td style="' + tdN + 'color:#B71C1C;font-weight:700;">₱' + fmt(Math.round(s.totalLostSales || 0)) + '</td>' +
     '</tr>').join('');
     const wrap = document.createElement('div');
-    wrap.style.cssText = 'position:fixed;left:-20000px;top:0;background:#fff;padding:20px;font-family:system-ui,-apple-system,Segoe UI,sans-serif;';
+    wrap.style.cssText = 'position:fixed;left:-20000px;top:0;background:#fff;padding:0;font-family:system-ui,-apple-system,Segoe UI,sans-serif;';
     wrap.innerHTML =
-      '<div style="' + trh + 'text-align:center;">' + scope + ' Store Risk Matrix</div>' +
-      '<div style="padding:8px 10px;background:#fff;color:#444;font-style:italic;font-size:12px;text-align:center;border:1px solid #cfd8dc;border-top:none;">' +
-        'As of ' + today + '  |  Scope: ' + scope + '  |  Categories: ' + RISK_MATRIX_CATEGORIES + '  |  ' + riskMatrixData.length + ' stores' +
+      '<div style="background:#fff;padding:14px 18px 10px;border-bottom:1px solid #e3ddc8;">' +
+        '<div style="font-size:16px;font-weight:700;color:#1f2328;letter-spacing:0.02em;">📊 ' + scope + ' Store Risk Matrix</div>' +
+        '<div style="font-size:11px;color:#6b6b6b;margin-top:4px;">As of ' + today + '  &middot;  Categories: ' + RISK_MATRIX_CATEGORIES + '  &middot;  ' + riskMatrixData.length + ' stores</div>' +
       '</div>' +
-      '<table style="border-collapse:collapse;margin-top:0;">' +
-        '<thead><tr>' + headers.map(h => '<th style="' + th + '">' + esc(h) + '</th>').join('') + '</tr></thead>' +
+      '<table style="border-collapse:collapse;width:100%;background:' + BODY + ';">' +
+        '<thead><tr>' + headers.map(([h, s]) => '<th style="' + s + '">' + esc(h) + '</th>').join('') + '</tr></thead>' +
         '<tbody>' + bodyRows + '</tbody>' +
       '</table>';
     document.body.appendChild(wrap);
