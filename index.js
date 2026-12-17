@@ -10045,10 +10045,10 @@ function exportHamExcel() {
     ['lastTransferIn','Transfer In'], ['lastTransferOut','Transfer Out']
   ];
   const view = q ? data.filter(r => cols.some(c => { const v = r[c[0]]; return v != null && String(v).toLowerCase().includes(q); })) : data;
-  const esc2 = v => { if (v == null) return ''; const s = String(v); return /[",\n]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s; };
+  const esc2 = v => { if (v == null) return ''; const s = String(v); return /[",\\n]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s; };
   const header = cols.map(c => esc2(c[1])).join(',');
   const rows = view.map(r => cols.map(c => esc2(r[c[0]])).join(','));
-  const csv = '﻿' + header + '\n' + rows.join('\n');
+  const csv = '\\uFEFF' + header + '\\n' + rows.join('\\n');
   const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
   const a = document.createElement('a');
   a.href = URL.createObjectURL(blob);
