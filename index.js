@@ -28,6 +28,7 @@ const GOOGLE_PRIVATE_KEY = (process.env.GOOGLE_PRIVATE_KEY || '').replace(/\\n/g
 const GDRIVE_FOLDER_ID = process.env.GDRIVE_FOLDER_ID;
 const INV_FILE_NAME = process.env.INV_FILE_NAME || 'InvData.csv';
 const STORES_FILE_NAME = process.env.STORES_FILE_NAME || 'ListOfStores.xlsx';
+const HAM_FILE_NAME = process.env.HAM_FILE_NAME || 'CMNV_HAM_Inventory.xlsx';
 const REFRESH_INTERVAL_MINUTES = parseInt(process.env.REFRESH_INTERVAL_MINUTES || '10');
 const LOGS_SHEET_ID = process.env.LOGS_SHEET_ID || '';
 const ACTION_PLANS_SHEET_ID = process.env.ACTION_PLANS_SHEET_ID || '';
@@ -63,6 +64,7 @@ let cache = {
   catMap: {},         // deptName (uppercase) -> catName
   upcMap: {},         // upc -> { sku, desc }
   top300: [],         // [{ area, storeNumber, storeName, rank, sku, desc }]
+  ham: [],            // SOND HAM Inventory [{ storeNumber, storeName, sku, desc }]
   sond: { ready: false, rows: [], tab: null, tabs: [], lastRefresh: null, error: null },  // CAMANAVA_SOND sheet (standalone)
   storeSkuIndex: {},  // "storeNum_skuCode" -> enriched row (for fast lookup)
   actionPlansAging: {},  // "storeNumber|skuCode" -> { actionPlan, user, updatedAt, rowNum }
@@ -589,6 +591,46 @@ function parseTop300XLSX(buffer) {
     if (storeNumber && sku) items.push({ area, storeNumber, storeName, rank, sku, desc });
   }
   console.log('[Top300] Loaded ' + items.length + ' Top 300 entries');
+  return items;
+}
+
+// ─── PARSE SOND HAM INVENTORY XLSX ────────────────────────────────────────────
+// Expected columns: Store ID, Store Name, SKU, Description (header-driven; falls
+// back to column positions A..D if headers missing). Only these four fields are
+// read — everything else is joined from InvData at request time.
+function parseHamXLSX(buffer) {
+  const wb = XLSX.read(buffer, { type: 'buffer' });
+  const sheetName = wb.SheetNames[0];
+  if (!sheetName) {
+    console.warn('[HAM] No sheets found in ' + HAM_FILE_NAME);
+    return [];
+  }
+  const ws = wb.Sheets[sheetName];
+  const data = XLSX.utils.sheet_to_json(ws, { header: 1, defval: '' });
+  if (!data.length) return [];
+  // Header detection — scan first row for known labels
+  const headers = (data[0] || []).map(h => String(h || '').trim().toLowerCase());
+  const isHeader = headers.some(h => /store|sku|desc/.test(h));
+  let colStore = 0, colStoreName = 1, colSku = 2, colDesc = 3;
+  if (isHeader) {
+    headers.forEach((h, i) => {
+      if (/^store\s*(id|number|#|code|no)/.test(h) || h === 'store') colStore = i;
+      else if (/store\s*name/.test(h)) colStoreName = i;
+      else if (/^sku(\s*code)?$/.test(h) || h === 'item' || h === 'item code') colSku = i;
+      else if (/desc/.test(h)) colDesc = i;
+    });
+  }
+  const items = [];
+  for (let i = isHeader ? 1 : 0; i < data.length; i++) {
+    const row = data[i];
+    if (!row) continue;
+    const storeNumber = (row[colStore] || '').toString().trim();
+    const storeName = (row[colStoreName] || '').toString().trim();
+    const sku = (row[colSku] || '').toString().trim();
+    const desc = (row[colDesc] || '').toString().trim();
+    if (storeNumber && sku) items.push({ storeNumber, storeName, sku, desc });
+  }
+  console.log('[HAM] Loaded ' + items.length + ' HAM entries from ' + sheetName);
   return items;
 }
 
@@ -1214,6 +1256,7 @@ async function refreshData(force = false) {
     let catMap = {};
     let upcMap = {};
     let top300 = [];
+    let hamItems = [];
     try {
       console.log('[Cache] Looking for ' + STORES_FILE_NAME + ' in folder ' + GDRIVE_FOLDER_ID);
       const storesFile = await retryNet('findFile(' + STORES_FILE_NAME + ')', () => findFile(drive, STORES_FILE_NAME));
@@ -1241,6 +1284,19 @@ async function refreshData(force = false) {
       console.warn('[Cache] Could not load stores file:', e.message);
     }
 
+    // SOND HAM Inventory — separate workbook with (Store ID, Store Name, SKU, Description)
+    try {
+      const hamFile = await retryNet('findFile(' + HAM_FILE_NAME + ')', () => findFile(drive, HAM_FILE_NAME));
+      if (hamFile) {
+        const hamBuffer = await retryNet('download(' + HAM_FILE_NAME + ')', () => downloadFileBuffer(drive, hamFile.id));
+        hamItems = parseHamXLSX(hamBuffer);
+      } else {
+        console.warn('[HAM] File not found in Drive folder: "' + HAM_FILE_NAME + '"');
+      }
+    } catch (e) {
+      console.warn('[HAM] Could not load HAM file:', e.message);
+    }
+
     console.log('[Cache] Parsing CSV...');
     const rawRows = await parseCSV(invBuffer);
     console.log(`[Cache] Parsed ${rawRows.length} rows.`);
@@ -1256,6 +1312,7 @@ async function refreshData(force = false) {
     if (Object.keys(catMap).length > 0) cache.catMap = catMap;
     if (Object.keys(upcMap).length > 0) cache.upcMap = upcMap;
     if (top300.length > 0) cache.top300 = top300;
+    cache.ham = hamItems;
     // Build fast store_sku lookup index for Top 300 join (and any future cross-references)
     const storeSkuIndex = {};
     for (const r of analytics.rows) {
@@ -1874,6 +1931,58 @@ app.get('/api/top300skus', (req, res) => {
       onHand: inv ? inv.onHand : null,
       qtyCases: inv ? (inv.stdPack > 0 && inv.stdPack === inv.onHand ? 'Per Piece' : (inv.stdPack > 0 && inv.onHand !== 0 ? +(inv.onHand / inv.stdPack).toFixed(2) : 'Per Piece')) : null,
       // Ave Weekly Sales = wkAveNet × avgCost (weekly sales value in ₱)
+      aveWklySales: inv ? +(inv.wkAveNet * inv.avgCost).toFixed(2) : null,
+      invValue: inv ? inv.onHandValue : null,
+      salesInvRatio: inv ? inv.salesInvRatio : null,
+      salesInvZone: inv ? inv.salesInvZone : '—',
+      p8ave: inv ? inv.p8ave : null,
+      daysCover: inv ? inv.skuDaysCover : null,
+      status,
+      incomingPO: inv ? inv.poOrderGR : null,
+      trfOnOrder: inv ? inv.trfOrderGR : null,
+      abc: inv ? (inv.abc || 'C') : 'C',
+      ads: inv && inv.ads != null ? +inv.ads.toFixed(2) : 0,
+      lostSalesPerWeek: inv ? inv.lostSalesPerWeek : null,
+      ico: inv ? inv.ico : '',
+      dateLastSold: inv ? formatDate(inv.dateLastSold) : '',
+      dateLastReceived: inv ? formatDate(inv.dateLastReceived) : '',
+      lastTransferIn: inv ? formatDate(inv.lastTransferIn) : '',
+      lastTransferOut: inv ? formatDate(inv.lastTransferOut) : ''
+    });
+  }
+  res.json(out);
+});
+
+// SOND HAM Inventory — joins CMNV_HAM_Inventory.xlsx (store, sku, desc) to
+// the enriched InvData index. Mirrors /api/top300skus; no rank column.
+app.get('/api/ham-skus', (req, res) => {
+  if (!cache.ready) return res.json({ error: 'Cache not ready' });
+  const filters = resolveFilters(req);
+  const ham = cache.ham || [];
+  const idx = cache.storeSkuIndex || {};
+  const storeMap = cache.storeMap || {};
+  const out = [];
+  for (const t of ham) {
+    const key = (t.storeNumber || '').trim() + '_' + (t.sku || '').trim();
+    const inv = idx[key];
+    const storeMeta = storeMap[t.storeNumber] || {};
+    const area = inv ? inv.area : (storeMeta.area || '');
+    if (filters.area && area !== filters.area) continue;
+    if (filters.store && t.storeNumber !== filters.store) continue;
+    if (filters.category && (!inv || !catPass(filters, inv.catName))) continue;
+    if (filters.dept && (!inv || inv.deptName !== filters.dept)) continue;
+    if (filters.subDept && (!inv || inv.subDeptName !== filters.subDept)) continue;
+    if (filters.cls && (!inv || inv.clsName !== filters.cls)) continue;
+    if (filters.supplier && (!inv || inv.supplierName !== filters.supplier)) continue;
+    const status = inv ? statusLabel(inv.status) : 'Not Found';
+    out.push({
+      area,
+      storeName: t.storeName ? (t.storeNumber + ' - ' + t.storeName) : (inv ? `${inv.storeNumber} - ${inv.storeName}` : t.storeNumber),
+      sku: t.sku,
+      itemDescription: t.desc || (inv ? inv.skuDesc : ''),
+      supplier: inv ? inv.supplierName : '',
+      onHand: inv ? inv.onHand : null,
+      qtyCases: inv ? (inv.stdPack > 0 && inv.stdPack === inv.onHand ? 'Per Piece' : (inv.stdPack > 0 && inv.onHand !== 0 ? +(inv.onHand / inv.stdPack).toFixed(2) : 'Per Piece')) : null,
       aveWklySales: inv ? +(inv.wkAveNet * inv.avgCost).toFixed(2) : null,
       invValue: inv ? inv.onHandValue : null,
       salesInvRatio: inv ? inv.salesInvRatio : null,
@@ -6244,6 +6353,7 @@ body, .app-shell { font-size: 14px; }
     <div class="nav-item" data-tab="ricereview" onclick="showTab('ricereview')"><span class="nav-ico">◉</span><span>Rice Stock Review</span></div>
     <div class="nav-item" data-tab="agingblack" onclick="showTab('agingblack')"><span class="nav-ico">◐</span><span>Aging &amp; Black Summary</span></div>
     <div class="nav-item" data-tab="sond" onclick="showTab('sond')"><span class="nav-ico">◆</span><span>SOND</span></div>
+    <div class="nav-item" data-tab="ham" onclick="showTab('ham')"><span class="nav-ico">◈</span><span>SOND HAM Inventory</span></div>
     <div class="nav-item" data-tab="focusbrand" onclick="showTab('focusbrand')"><span class="nav-ico">⬚</span><span>Focus Brand</span></div>
 
     <div class="nav-section" id="nav-section-system">System</div>
@@ -6375,6 +6485,7 @@ body, .app-shell { font-size: 14px; }
       <div class="tab" onclick="showTab('focusbrand')">🏷 Focus Brand</div>
       <div class="tab" onclick="showTab('agingblack')">📉 Aging & Black Summary</div>
       <div class="tab" onclick="showTab('sond')">🎄 SOND</div>
+      <div class="tab" onclick="showTab('ham')">🍖 SOND HAM Inventory</div>
       <div class="tab" id="tab-btn-logs" onclick="showTab('logs')" style="display:none;">🔐 Activity Log</div>
     </div>
 
@@ -7743,6 +7854,53 @@ body, .app-shell { font-size: 14px; }
       </div>
     </div>
 
+    <!-- SOND HAM INVENTORY TAB — same column set as SKU Analysis / Top 300 Blitz,
+         filtered to the (Store ID, SKU) pairs in CMNV_HAM_Inventory.xlsx -->
+    <div id="tab-ham" style="display:none;">
+      <div class="section">
+        <div class="section-header">
+          <div class="section-title">🍖 SOND HAM Inventory <span class="badge badge-green" id="ham-count">0</span>
+            <span class="totals-pill" id="ham-totals"></span>
+          </div>
+          <div class="section-actions">
+            <input type="text" class="table-search" placeholder="Search..." oninput="searchTable('ham-table',this.value)"/>
+            <button class="btn btn-sm" onclick="exportHamExcel()" id="ham-export-btn">⬇ Export Excel</button>
+          </div>
+        </div>
+        <div class="table-wrap" style="max-height:70vh;overflow:auto;">
+        <table id="ham-table">
+          <thead>
+            <tr>
+              <th data-field="area" onclick="sortTable('ham-table',0)">Area</th>
+              <th data-field="storeName" onclick="sortTable('ham-table',1)">Store Name</th>
+              <th data-field="abc" onclick="sortTable('ham-table',2)" title="ABC classification per store based on ADS">ABC</th>
+              <th data-field="sku" onclick="sortTable('ham-table',3)">SKU</th>
+              <th data-field="itemDescription" onclick="sortTable('ham-table',4)">Item Description</th>
+              <th data-field="supplier" onclick="sortTable('ham-table',5)">Supplier</th>
+              <th data-field="onHand" onclick="sortTable('ham-table',6)">On Hand</th>
+              <th data-field="qtyCases" onclick="sortTable('ham-table',7)">Qty in Cases</th>
+              <th data-field="aveWklySales" onclick="sortTable('ham-table',8)">Ave Weekly Sales</th>
+              <th data-field="invValue" onclick="sortTable('ham-table',9)">Inv Value</th>
+              <th data-field="salesInvRatio" onclick="sortTable('ham-table',10)">Sales/Inv Ratio</th>
+              <th data-field="salesInvZone" onclick="sortTable('ham-table',11)">Zone</th>
+              <th data-field="p8ave" onclick="sortTable('ham-table',12)">P8 Ave/Week</th>
+              <th data-field="daysCover" onclick="sortTable('ham-table',13)">Days Cover</th>
+              <th data-field="status" onclick="sortTable('ham-table',14)">Status</th>
+              <th data-field="incomingPO" onclick="sortTable('ham-table',15)">Incoming PO</th>
+              <th data-field="lostSalesPerWeek" onclick="sortTable('ham-table',16)">Lost Sales/Wk</th>
+              <th data-field="ico" onclick="sortTable('ham-table',17)">ICO</th>
+              <th data-field="dateLastSold" onclick="sortTable('ham-table',18)">Last Sold</th>
+              <th data-field="dateLastReceived" onclick="sortTable('ham-table',19)">Last Received</th>
+              <th data-field="lastTransferIn" onclick="sortTable('ham-table',20)">Transfer In</th>
+              <th data-field="lastTransferOut" onclick="sortTable('ham-table',21)">Transfer Out</th>
+            </tr>
+          </thead>
+          <tbody id="ham-body"><tr><td colspan="22" class="empty">Loading...</td></tr></tbody>
+        </table>
+        </div>
+      </div>
+    </div>
+
     <!-- ACTIVITY LOG TAB (admin only) -->
     <div id="tab-logs" style="display:none;">
       <div class="section">
@@ -8751,6 +8909,7 @@ async function loadTabData() {
   if (activeTab === 'focusbrand') await loadFocusBrand(1);
   if (activeTab === 'agingblack') await loadAgingBlack();
   if (activeTab === 'sond') await loadSOND();
+  if (activeTab === 'ham') await loadHam();
   if (activeTab === 'logs') await loadLogs();
 }
 
@@ -9791,6 +9950,101 @@ async function loadTop300() {
   renderTop300Analytics(Array.isArray(metrics) ? metrics : [], data);
   renderTop300Body();
   buildTop300SirSummary(data);
+}
+// ── SOND HAM Inventory — mirrors Top 300 render, no rank column ─────────────
+async function loadHam() {
+  const q = filterQuery();
+  const res = await fetch('/api/ham-skus' + q);
+  const data = await res.json();
+  if (!Array.isArray(data)) return;
+  tableData.ham = data;
+  document.getElementById('ham-count').textContent = fmt(data.length);
+  const tOnHand = data.reduce((s, x) => s + (Number(x.onHand) || 0), 0);
+  const tInvValue = data.reduce((s, x) => s + (Number(x.invValue) || 0), 0);
+  const tIncomingPO = data.reduce((s, x) => s + (Number(x.incomingPO) || 0), 0);
+  const totals = document.getElementById('ham-totals');
+  if (totals) {
+    totals.innerHTML = '<span class="tp-label">Total On Hand:</span> <span class="tp-value">' + fmt(tOnHand) +
+      '</span> &nbsp;|&nbsp; <span class="tp-label">Total Inv Value:</span> <span class="tp-value">₱' + fmtN(tInvValue) +
+      '</span> &nbsp;|&nbsp; <span class="tp-label">Total Incoming PO:</span> <span class="tp-value">' + fmt(tIncomingPO) + '</span>';
+  }
+  renderHamBody();
+}
+function renderHamBody() {
+  const tbody = document.getElementById('ham-body');
+  if (!tbody) return;
+  const q = (tableSearch.ham || '').toLowerCase().trim();
+  const cols = ['area','storeName','abc','sku','itemDescription','supplier','onHand','qtyCases','aveWklySales','invValue','salesInvRatio','salesInvZone','p8ave','daysCover','status','incomingPO','lostSalesPerWeek','ico','dateLastSold','dateLastReceived','lastTransferIn','lastTransferOut'];
+  const data = tableData.ham || [];
+  const view = q
+    ? data.filter(r => cols.some(f => { const v = r[f]; return v != null && String(v).toLowerCase().includes(q); }))
+    : data;
+  document.getElementById('ham-count').textContent = fmt(view.length);
+  tbody.innerHTML = view.length === 0
+    ? '<tr><td colspan="22" class="empty">No data found</td></tr>'
+    : view.map(renderHamRow).join('');
+}
+function renderHamRow(r) {
+  const dc = r.daysCover != null ? r.daysCover.toFixed(0) + 'd' : '—';
+  const p8 = r.p8ave != null ? fmtN(r.p8ave) : '—';
+  const onHand = r.onHand != null ? fmt(r.onHand) : '—';
+  const incPO = r.incomingPO != null ? fmt(r.incomingPO) : '—';
+  const lostSales = r.lostSalesPerWeek != null ? '₱' + fmtN(r.lostSalesPerWeek) : '—';
+  const statusClass = statusClassFor(r.status);
+  const onHandStyle = (r.onHand !== null && r.onHand < 0) ? ' style="color:var(--red-light);font-weight:600;"' : '';
+  const dcColor = r.daysCover != null && r.daysCover < 7 ? 'color:var(--red-light);' :
+                  r.daysCover != null && r.daysCover > 90 ? 'color:var(--yellow-light);' : '';
+  const qtyCases = r.qtyCases == null ? '—' : (r.qtyCases === 'Per Piece' ? '<span style="color:var(--text2);font-style:italic;">Per Piece</span>' : fmtN(r.qtyCases));
+  return '<tr>' +
+    '<td><span class="badge badge-blue">' + esc(r.area) + '</span></td>' +
+    '<td>' + esc(r.storeName) + '</td>' +
+    abcCell(r.abc) +
+    '<td class="mono">' + esc(r.sku) + '</td>' +
+    '<td>' + esc(r.itemDescription) + '</td>' +
+    '<td>' + esc(r.supplier) + '</td>' +
+    '<td class="mono"' + onHandStyle + '>' + onHand + '</td>' +
+    '<td class="mono">' + qtyCases + '</td>' +
+    '<td class="mono">' + (r.aveWklySales != null ? '₱' + fmtN(r.aveWklySales) : '—') + '</td>' +
+    '<td class="mono">' + (r.invValue != null ? '₱' + fmtN(r.invValue) : '—') + '</td>' +
+    salesInvRatioCell(r) +
+    zoneCell(r) +
+    '<td class="mono">' + p8 + '</td>' +
+    '<td class="mono" style="' + dcColor + '">' + dc + '</td>' +
+    '<td><span class="' + statusClass + '">' + esc(r.status) + '</span></td>' +
+    '<td class="mono">' + incPO + '</td>' +
+    '<td class="mono">' + lostSales + '</td>' +
+    '<td class="mono">' + esc(r.ico || '—') + '</td>' +
+    '<td class="mono">' + esc(r.dateLastSold) + '</td>' +
+    '<td class="mono">' + esc(r.dateLastReceived) + '</td>' +
+    '<td class="mono">' + esc(r.lastTransferIn) + '</td>' +
+    '<td class="mono">' + esc(r.lastTransferOut) + '</td>' +
+    '</tr>';
+}
+function exportHamExcel() {
+  // Download the current HAM dataset as CSV honoring the on-screen search. Keeps
+  // the browser-side export simple; backend can be upgraded to a styled XLSX later.
+  const data = tableData.ham || [];
+  const q = (tableSearch.ham || '').toLowerCase().trim();
+  const cols = [
+    ['area','Area'], ['storeName','Store Name'], ['abc','ABC'], ['sku','SKU'],
+    ['itemDescription','Item Description'], ['supplier','Supplier'],
+    ['onHand','On Hand'], ['qtyCases','Qty in Cases'], ['aveWklySales','Ave Weekly Sales'],
+    ['invValue','Inv Value'], ['salesInvRatio','Sales/Inv Ratio'], ['salesInvZone','Zone'],
+    ['p8ave','P8 Ave/Week'], ['daysCover','Days Cover'], ['status','Status'],
+    ['incomingPO','Incoming PO'], ['lostSalesPerWeek','Lost Sales/Wk'], ['ico','ICO'],
+    ['dateLastSold','Last Sold'], ['dateLastReceived','Last Received'],
+    ['lastTransferIn','Transfer In'], ['lastTransferOut','Transfer Out']
+  ];
+  const view = q ? data.filter(r => cols.some(c => { const v = r[c[0]]; return v != null && String(v).toLowerCase().includes(q); })) : data;
+  const esc2 = v => { if (v == null) return ''; const s = String(v); return /[",\n]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s; };
+  const header = cols.map(c => esc2(c[1])).join(',');
+  const rows = view.map(r => cols.map(c => esc2(r[c[0]])).join(','));
+  const csv = '﻿' + header + '\n' + rows.join('\n');
+  const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = 'SOND_HAM_Inventory_' + new Date().toISOString().slice(0,10) + '.csv';
+  document.body.appendChild(a); a.click(); document.body.removeChild(a);
 }
 // ── Sales/Inv Ratio summary per store (Top 300 SKUs only) ───────────────────
 function buildTop300SirSummary(items) {
@@ -11519,7 +11773,7 @@ function renderSupplierRow(r) {
 
 // ─── TABS ─────────────────────────────────────────────────────────────────────
 function showTab(name) {
-  ['overview','outofstock','critical','overstock','aging','blackinv','negsku','deadstock','stores','suppliers','skus','top300','ricereview','agingblack','sond','focusbrand','logs'].forEach(t => {
+  ['overview','outofstock','critical','overstock','aging','blackinv','negsku','deadstock','stores','suppliers','skus','top300','ricereview','agingblack','sond','ham','focusbrand','logs'].forEach(t => {
     const el = document.getElementById('tab-' + t);
     if (el) el.style.display = t === name ? '' : 'none';
   });
@@ -11588,6 +11842,7 @@ function renderFromCache(key) {
   if (key === 'rice') { renderRiceBody(); return true; }
   if (key === 'problemInv') { renderProblemInvBody(); return true; }
   if (key === 'top300') { renderTop300Body(); return true; }
+  if (key === 'ham') { renderHamBody(); return true; }
   if (key === 'top300Sir') { renderTop300SirBody(); return true; }
   if (key === 'agingblackAging') { renderAgingBlackBody('aging'); return true; }
   if (key === 'agingblackBlack') { renderAgingBlackBody('black'); return true; }
@@ -11657,6 +11912,8 @@ function getTableConfig(tableId) {
       cols: ['area','storeName','onHand','qtyCases','aveWklySales','invValue','salesInvRatio','zone','p8ave','daysCover','onOrderTotal'] },
     'top300-table':     { key: 'top300',     render: renderTop300Row,     pagination: 'top300-pagination',
       cols: ['area','storeName','abc','rank','sku','itemDescription','supplier','onHand','qtyCases','aveWklySales','invValue','salesInvRatio','salesInvZone','p8ave','daysCover','status','incomingPO','lostSalesPerWeek','ico','dateLastSold','dateLastReceived','lastTransferIn','lastTransferOut'] },
+    'ham-table':        { key: 'ham',        render: renderHamRow,        pagination: 'ham-pagination',
+      cols: ['area','storeName','abc','sku','itemDescription','supplier','onHand','qtyCases','aveWklySales','invValue','salesInvRatio','salesInvZone','p8ave','daysCover','status','incomingPO','lostSalesPerWeek','ico','dateLastSold','dateLastReceived','lastTransferIn','lastTransferOut'] },
     'rice-table':       { key: 'rice',       render: renderRiceRow,       pagination: 'rice-pagination',
       cols: ['priority','area','store','skuCode','upc','skuDesc','supplier','onHand','avgDailySales','daysCover','stockStatus','incomingStatus','incomingQty','dateLastOrdered','action'] },
     'problem-inv-table': { key: 'problemInv', render: renderProblemInvRow, pagination: 'problem-inv-pagination',
