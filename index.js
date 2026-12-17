@@ -2014,6 +2014,250 @@ app.get('/api/ham-skus', (req, res) => {
   res.json(out);
 });
 
+// SOND HAM Inventory — styled XLSX export with Items + two summary sheets.
+// Dark-green header to match Supplier/Store Risk theme, autofilter on every sheet,
+// honors on-screen sort via `order=storeNumber|sku,…`.
+app.get('/api/ham/export-xlsx', async (req, res) => {
+  if (!cache.ready) return res.status(503).send('Cache not ready');
+  try {
+    const filters = resolveFilters(req);
+    const ham = cache.ham || [];
+    const idx = cache.storeSkuIndex || {};
+    const storeMap = cache.storeMap || {};
+
+    // Build the detail rows (same join as /api/ham-skus)
+    const rows = [];
+    for (const t of ham) {
+      const key = (t.storeNumber || '').trim() + '_' + (t.sku || '').trim();
+      const inv = idx[key];
+      const storeMeta = storeMap[t.storeNumber] || {};
+      const area = inv ? inv.area : (storeMeta.area || '');
+      if (filters.area && area !== filters.area) continue;
+      if (filters.store && t.storeNumber !== filters.store) continue;
+      if (filters.category && (!inv || !catPass(filters, inv.catName))) continue;
+      if (filters.dept && (!inv || inv.deptName !== filters.dept)) continue;
+      if (filters.supplier && (!inv || inv.supplierName !== filters.supplier)) continue;
+      rows.push({
+        storeNumber: t.storeNumber, area,
+        storeName: t.storeName || (inv ? inv.storeName : ''),
+        sku: t.sku,
+        desc: t.desc || (inv ? inv.skuDesc : ''),
+        supplier: inv ? inv.supplierName : '',
+        abc: inv ? (inv.abc || 'C') : 'C',
+        onHand: inv ? inv.onHand : null,
+        qtyCases: inv && inv.stdPack > 0 && inv.onHand > 0 ? +(inv.onHand / inv.stdPack).toFixed(2) : null,
+        aveWklySales: inv ? +(inv.wkAveNet * inv.avgCost).toFixed(2) : null,
+        invValue: inv ? Math.round(inv.onHandValue || 0) : null,
+        salesInvRatio: inv && inv.salesInvRatio != null ? +(+inv.salesInvRatio).toFixed(4) : null,
+        p8ave: inv ? inv.p8ave : null,
+        daysCover: inv && inv.skuDaysCover != null ? Math.round(inv.skuDaysCover) : null,
+        status: inv ? statusLabel(inv.status) : 'Not Found',
+        incomingPO: inv ? (inv.poOrderGR || 0) : 0,
+        lostSalesPerWeek: inv ? Math.round(inv.lostSalesPerWeek || 0) : 0,
+        dateLastSold: inv ? formatDate(inv.dateLastSold) : '',
+        dateLastReceived: inv ? formatDate(inv.dateLastReceived) : ''
+      });
+    }
+
+    // Honor on-screen sort: order=storeNumber|sku,storeNumber|sku,...
+    const orderParam = String(req.query.order || '').trim();
+    if (orderParam) {
+      const rank = new Map();
+      orderParam.split(',').forEach((k, i) => rank.set(k, i));
+      rows.sort((a, b) => {
+        const ka = a.storeNumber + '|' + a.sku, kb = b.storeNumber + '|' + b.sku;
+        const ra = rank.has(ka) ? rank.get(ka) : 1e9;
+        const rb = rank.has(kb) ? rank.get(kb) : 1e9;
+        return ra - rb;
+      });
+    }
+
+    const DARK_GREEN = 'FF0D3321';
+    const HEADER_FONT = { bold: true, color: { argb: 'FFFFFFFF' }, size: 11 };
+    const TITLE_FONT = { bold: true, color: { argb: 'FFFFFFFF' }, size: 15 };
+    const thin = { style: 'thin', color: { argb: 'FFBDBDBD' } };
+    const border = { top: thin, bottom: thin, left: thin, right: thin };
+    const dcFill = d => d == null ? null : (d < 7 || d > 90 ? 'FFFFCDD2' : d < 15 || d > 60 ? 'FFFFF3C4' : 'FFC8E6C9');
+
+    const wb = new ExcelJS.Workbook();
+    wb.creator = 'CAMANAVA Inventory Dashboard';
+    wb.created = new Date();
+
+    const scopeLabel = filters.store ? (storeMap[filters.store] ? filters.store + ' - ' + (storeMap[filters.store].storeName || '') : filters.store)
+                     : filters.area ? filters.area
+                     : 'CAMANAVA (All Stores)';
+    const todayStr = new Date().toLocaleDateString('en-US', { year: 'numeric', month: 'long', day: 'numeric' });
+
+    // Helper: paint a title + subtitle banner spanning n columns, headers in row 3
+    const writeHeader = (ws, cols, title, subtitle) => {
+      const n = cols.length;
+      ws.mergeCells(1, 1, 1, n);
+      const t = ws.getCell(1, 1);
+      t.value = title; t.font = TITLE_FONT;
+      t.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: DARK_GREEN } };
+      t.alignment = { vertical: 'middle', horizontal: 'center' };
+      ws.getRow(1).height = 30;
+      ws.mergeCells(2, 1, 2, n);
+      const s = ws.getCell(2, 1); s.value = subtitle;
+      s.font = { italic: true, size: 10, color: { argb: 'FF37474F' } };
+      s.alignment = { vertical: 'middle', horizontal: 'center' };
+      ws.getRow(2).height = 20;
+      cols.forEach(([h, w], i) => {
+        const c = ws.getCell(3, i + 1); c.value = h;
+        c.font = HEADER_FONT;
+        c.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: DARK_GREEN } };
+        c.alignment = { vertical: 'middle', horizontal: 'center', wrapText: true };
+        c.border = border;
+        ws.getColumn(i + 1).width = w;
+      });
+      ws.getRow(3).height = 24;
+      ws.views = [{ state: 'frozen', ySplit: 3 }];
+      ws.autoFilter = { from: { row: 3, column: 1 }, to: { row: 3, column: n } };
+    };
+
+    // ── Sheet 1: Items ──────────────────────────────────────────────────────
+    const ws1 = wb.addWorksheet('Items');
+    const itemCols = [
+      ['Area', 14], ['Store #', 10], ['Store Name', 24], ['ABC', 6],
+      ['SKU', 14], ['Item Description', 38], ['Supplier', 24],
+      ['On Hand', 10], ['Qty in Cases', 12], ['Ave Wkly Sales', 14],
+      ['Inv Value', 14], ['Sales/Inv Ratio', 13], ['P8 Ave/Week', 12],
+      ['Days Cover', 11], ['Status', 14], ['Incoming PO', 12],
+      ['Lost Sales/Wk', 13], ['Last Sold', 12], ['Last Received', 12]
+    ];
+    writeHeader(ws1, itemCols, 'SOND HAM Inventory — ' + scopeLabel,
+      'As of ' + todayStr + '  |  ' + rows.length + ' SKU-store rows');
+    let r = 4;
+    rows.forEach(x => {
+      const vals = [x.area, x.storeNumber, x.storeName, x.abc, x.sku, x.desc, x.supplier,
+        x.onHand, x.qtyCases, x.aveWklySales, x.invValue, x.salesInvRatio, x.p8ave,
+        x.daysCover, x.status, x.incomingPO, x.lostSalesPerWeek, x.dateLastSold, x.dateLastReceived];
+      vals.forEach((v, i) => {
+        const c = ws1.getCell(r, i + 1);
+        c.value = v == null ? '—' : v;
+        c.border = border;
+        if ([7, 8, 15].includes(i)) c.numFmt = '#,##0';
+        if ([9, 10].includes(i)) c.numFmt = '₱#,##0';
+        if (i === 11 && typeof v === 'number') c.numFmt = '0.00%';
+        if (i === 12) c.numFmt = '#,##0.0';
+        if (i === 13 && typeof v === 'number') {
+          const fill = dcFill(v);
+          if (fill) c.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: fill } };
+          c.numFmt = '#,##0" d"';
+        }
+        if (i === 16 && typeof v === 'number') {
+          c.numFmt = '₱#,##0';
+          if (v > 0) c.font = { color: { argb: 'FFC62828' }, bold: true };
+        }
+      });
+      r++;
+    });
+
+    // ── Sheet 2: Summary per Store ──────────────────────────────────────────
+    const byStore = new Map();
+    rows.forEach(x => {
+      const k = x.storeNumber;
+      if (!byStore.has(k)) byStore.set(k, {
+        area: x.area, storeNumber: x.storeNumber, storeName: x.storeName,
+        skus: 0, onHand: 0, invValue: 0, aveWklySales: 0, lostSales: 0, incomingPO: 0,
+        oos: 0, critical: 0, overstock: 0, dead: 0, notFound: 0, healthy: 0
+      });
+      const g = byStore.get(k);
+      g.skus++;
+      g.onHand += Number(x.onHand) || 0;
+      g.invValue += Number(x.invValue) || 0;
+      g.aveWklySales += Number(x.aveWklySales) || 0;
+      g.lostSales += Number(x.lostSalesPerWeek) || 0;
+      g.incomingPO += Number(x.incomingPO) || 0;
+      if (x.status === 'Out of Stock') g.oos++;
+      else if (x.status === 'Critical') g.critical++;
+      else if (x.status === 'Overstock') g.overstock++;
+      else if (x.status === 'Dead Stock' || x.status === 'Deadstock') g.dead++;
+      else if (x.status === 'Not Found') g.notFound++;
+      else g.healthy++;
+    });
+    const ws2 = wb.addWorksheet('Summary per Store');
+    const storeCols = [
+      ['Area', 14], ['Store #', 10], ['Store Name', 28], ['SKUs', 8],
+      ['On Hand', 12], ['Inv Value', 14], ['Ave Wkly Sales', 14],
+      ['Incoming PO', 12], ['Lost Sales/Wk', 14],
+      ['OOS', 7], ['Critical', 9], ['Overstock', 10], ['Dead', 7], ['Healthy', 9], ['Not Found', 10]
+    ];
+    writeHeader(ws2, storeCols, 'Summary per Store — SOND HAM Inventory',
+      'As of ' + todayStr + '  |  ' + byStore.size + ' stores  |  Scope: ' + scopeLabel);
+    r = 4;
+    [...byStore.values()].sort((a, b) => b.invValue - a.invValue).forEach(g => {
+      const vals = [g.area, g.storeNumber, g.storeName, g.skus, Math.round(g.onHand),
+        Math.round(g.invValue), Math.round(g.aveWklySales), Math.round(g.incomingPO),
+        Math.round(g.lostSales), g.oos, g.critical, g.overstock, g.dead, g.healthy, g.notFound];
+      vals.forEach((v, i) => {
+        const c = ws2.getCell(r, i + 1);
+        c.value = v; c.border = border;
+        if ([3, 4, 7, 9, 10, 11, 12, 13, 14].includes(i)) c.numFmt = '#,##0';
+        if ([5, 6, 8].includes(i)) c.numFmt = '₱#,##0';
+        if (i === 8 && v > 0) c.font = { color: { argb: 'FFC62828' }, bold: true };
+      });
+      r++;
+    });
+
+    // ── Sheet 3: Summary per Item (per SKU, totals across all stores in scope) ─
+    const bySku = new Map();
+    rows.forEach(x => {
+      const k = x.sku;
+      if (!bySku.has(k)) bySku.set(k, {
+        sku: x.sku, desc: x.desc, supplier: x.supplier,
+        stores: 0, onHand: 0, invValue: 0, aveWklySales: 0, lostSales: 0, incomingPO: 0,
+        oos: 0, critical: 0, overstock: 0, dead: 0, notFound: 0, healthy: 0
+      });
+      const g = bySku.get(k);
+      g.stores++;
+      g.onHand += Number(x.onHand) || 0;
+      g.invValue += Number(x.invValue) || 0;
+      g.aveWklySales += Number(x.aveWklySales) || 0;
+      g.lostSales += Number(x.lostSalesPerWeek) || 0;
+      g.incomingPO += Number(x.incomingPO) || 0;
+      if (x.status === 'Out of Stock') g.oos++;
+      else if (x.status === 'Critical') g.critical++;
+      else if (x.status === 'Overstock') g.overstock++;
+      else if (x.status === 'Dead Stock' || x.status === 'Deadstock') g.dead++;
+      else if (x.status === 'Not Found') g.notFound++;
+      else g.healthy++;
+    });
+    const ws3 = wb.addWorksheet('Summary per Item');
+    const skuCols = [
+      ['SKU', 14], ['Item Description', 40], ['Supplier', 24], ['Stores', 8],
+      ['On Hand', 12], ['Inv Value', 14], ['Ave Wkly Sales', 14],
+      ['Incoming PO', 12], ['Lost Sales/Wk', 14],
+      ['OOS', 7], ['Critical', 9], ['Overstock', 10], ['Dead', 7], ['Healthy', 9], ['Not Found', 10]
+    ];
+    writeHeader(ws3, skuCols, 'Summary per Item — SOND HAM Inventory',
+      'As of ' + todayStr + '  |  ' + bySku.size + ' SKUs  |  Scope: ' + scopeLabel);
+    r = 4;
+    [...bySku.values()].sort((a, b) => b.invValue - a.invValue).forEach(g => {
+      const vals = [g.sku, g.desc, g.supplier, g.stores, Math.round(g.onHand),
+        Math.round(g.invValue), Math.round(g.aveWklySales), Math.round(g.incomingPO),
+        Math.round(g.lostSales), g.oos, g.critical, g.overstock, g.dead, g.healthy, g.notFound];
+      vals.forEach((v, i) => {
+        const c = ws3.getCell(r, i + 1);
+        c.value = v; c.border = border;
+        if ([3, 4, 7, 9, 10, 11, 12, 13, 14].includes(i)) c.numFmt = '#,##0';
+        if ([5, 6, 8].includes(i)) c.numFmt = '₱#,##0';
+        if (i === 8 && v > 0) c.font = { color: { argb: 'FFC62828' }, bold: true };
+      });
+      r++;
+    });
+
+    const fname = 'SOND_HAM_Inventory_' + scopeLabel.replace(/[^A-Za-z0-9 _-]/g, '').replace(/\s+/g, '_') +
+      '_' + new Date().toISOString().slice(0, 10) + '.xlsx';
+    res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+    res.setHeader('Content-Disposition', 'attachment; filename="' + fname + '"');
+    await wb.xlsx.write(res); res.end();
+  } catch (e) {
+    console.error('[HAM export]', e.message);
+    res.status(500).send('Export failed: ' + e.message);
+  }
+});
+
 // Top 300 SKU Store Metrics — KPI per store ranked best to worst
 // Score formula: (OOS% × 0.6) + (Critical% × 0.4). Lower is better.
 app.get('/api/top300-store-metrics', (req, res) => {
@@ -10030,30 +10274,14 @@ function renderHamRow(r) {
     '</tr>';
 }
 function exportHamExcel() {
-  // Download the current HAM dataset as CSV honoring the on-screen search. Keeps
-  // the browser-side export simple; backend can be upgraded to a styled XLSX later.
+  // Backend endpoint streams a styled XLSX with three sheets: Items, Summary per Store,
+  // Summary per Item. Pass the visible SKU order so the Items sheet mirrors the on-screen sort.
   const data = tableData.ham || [];
-  const q = (tableSearch.ham || '').toLowerCase().trim();
-  const cols = [
-    ['area','Area'], ['storeName','Store Name'], ['abc','ABC'], ['sku','SKU'],
-    ['itemDescription','Item Description'], ['supplier','Supplier'],
-    ['onHand','On Hand'], ['qtyCases','Qty in Cases'], ['aveWklySales','Ave Weekly Sales'],
-    ['invValue','Inv Value'], ['salesInvRatio','Sales/Inv Ratio'], ['salesInvZone','Zone'],
-    ['p8ave','P8 Ave/Week'], ['daysCover','Days Cover'], ['status','Status'],
-    ['incomingPO','Incoming PO'], ['lostSalesPerWeek','Lost Sales/Wk'], ['ico','ICO'],
-    ['dateLastSold','Last Sold'], ['dateLastReceived','Last Received'],
-    ['lastTransferIn','Transfer In'], ['lastTransferOut','Transfer Out']
-  ];
-  const view = q ? data.filter(r => cols.some(c => { const v = r[c[0]]; return v != null && String(v).toLowerCase().includes(q); })) : data;
-  const esc2 = v => { if (v == null) return ''; const s = String(v); return /[",\\n]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s; };
-  const header = cols.map(c => esc2(c[1])).join(',');
-  const rows = view.map(r => cols.map(c => esc2(r[c[0]])).join(','));
-  const csv = '\\uFEFF' + header + '\\n' + rows.join('\\n');
-  const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
-  const a = document.createElement('a');
-  a.href = URL.createObjectURL(blob);
-  a.download = 'SOND_HAM_Inventory_' + new Date().toISOString().slice(0,10) + '.csv';
-  document.body.appendChild(a); a.click(); document.body.removeChild(a);
+  const order = data.map(r => (r.storeName || '').split(' - ')[0].trim() + '|' + r.sku).join(',');
+  const q = filterQuery();
+  const sep = q.indexOf('?') === 0 ? '&' : '?';
+  const url = '/api/ham/export-xlsx' + q + sep + 'order=' + encodeURIComponent(order);
+  window.location.href = url;
 }
 // ── Sales/Inv Ratio summary per store (Top 300 SKUs only) ───────────────────
 function buildTop300SirSummary(items) {
