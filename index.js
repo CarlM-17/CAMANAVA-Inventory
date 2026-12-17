@@ -594,6 +594,25 @@ function parseTop300XLSX(buffer) {
   return items;
 }
 
+// ─── LOAD SOND HAM INVENTORY (background, non-blocking) ──────────────────────
+// Separated from the main cache bootstrap so a missing/slow HAM file cannot
+// delay "cache ready" — the app comes up first, HAM populates shortly after.
+async function loadHamCache(drive) {
+  if (!drive) return;
+  try {
+    const hamFile = await retryNet('findFile(' + HAM_FILE_NAME + ')', () => findFile(drive, HAM_FILE_NAME));
+    if (!hamFile) {
+      console.warn('[HAM] File not found in Drive folder: "' + HAM_FILE_NAME + '"');
+      cache.ham = [];
+      return;
+    }
+    const hamBuffer = await retryNet('download(' + HAM_FILE_NAME + ')', () => downloadFileBuffer(drive, hamFile.id));
+    cache.ham = parseHamXLSX(hamBuffer);
+  } catch (e) {
+    console.warn('[HAM] Could not load HAM file:', e.message);
+  }
+}
+
 // ─── PARSE SOND HAM INVENTORY XLSX ────────────────────────────────────────────
 // Expected columns: Store ID, Store Name, SKU, Description (header-driven; falls
 // back to column positions A..D if headers missing). Only these four fields are
@@ -1256,7 +1275,6 @@ async function refreshData(force = false) {
     let catMap = {};
     let upcMap = {};
     let top300 = [];
-    let hamItems = [];
     try {
       console.log('[Cache] Looking for ' + STORES_FILE_NAME + ' in folder ' + GDRIVE_FOLDER_ID);
       const storesFile = await retryNet('findFile(' + STORES_FILE_NAME + ')', () => findFile(drive, STORES_FILE_NAME));
@@ -1284,19 +1302,6 @@ async function refreshData(force = false) {
       console.warn('[Cache] Could not load stores file:', e.message);
     }
 
-    // SOND HAM Inventory — separate workbook with (Store ID, Store Name, SKU, Description)
-    try {
-      const hamFile = await retryNet('findFile(' + HAM_FILE_NAME + ')', () => findFile(drive, HAM_FILE_NAME));
-      if (hamFile) {
-        const hamBuffer = await retryNet('download(' + HAM_FILE_NAME + ')', () => downloadFileBuffer(drive, hamFile.id));
-        hamItems = parseHamXLSX(hamBuffer);
-      } else {
-        console.warn('[HAM] File not found in Drive folder: "' + HAM_FILE_NAME + '"');
-      }
-    } catch (e) {
-      console.warn('[HAM] Could not load HAM file:', e.message);
-    }
-
     console.log('[Cache] Parsing CSV...');
     const rawRows = await parseCSV(invBuffer);
     console.log(`[Cache] Parsed ${rawRows.length} rows.`);
@@ -1312,7 +1317,6 @@ async function refreshData(force = false) {
     if (Object.keys(catMap).length > 0) cache.catMap = catMap;
     if (Object.keys(upcMap).length > 0) cache.upcMap = upcMap;
     if (top300.length > 0) cache.top300 = top300;
-    cache.ham = hamItems;
     // Build fast store_sku lookup index for Top 300 join (and any future cross-references)
     const storeSkuIndex = {};
     for (const r of analytics.rows) {
@@ -1335,6 +1339,11 @@ async function refreshData(force = false) {
 
     // Load action plans in the background (don't block cache-ready signal)
     loadActionPlans().catch(e => console.warn('[ActionPlans] Background load failed:', e.message));
+
+    // Load SOND HAM Inventory in the background — a missing or slow file must
+    // not block the cache-ready signal (the "connecting to data source" screen
+    // stays up while this promise is in flight).
+    loadHamCache(drive).catch(e => console.warn('[HAM] Background load failed:', e.message));
 
     // Pre-build the AI snapshot now, while we're already off the request path.
     // Doing this per-request blocked the event loop for >60s on 213k rows, which
